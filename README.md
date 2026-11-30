@@ -25,3 +25,7 @@ AI tools: you may use any of them, as much as you like.
 
 The arm's model comes from MuJoCo Menagerie (`env/assets/agilex_piper`, MIT licence, with a single visual mesh per
 link). The dynamics and the depth noise are those of this test, not of the real products.
+
+
+# Solution
+Before running follow the **Installation Instruction** in 
