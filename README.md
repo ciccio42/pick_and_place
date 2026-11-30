@@ -28,4 +28,4 @@ link). The dynamics and the depth noise are those of this test, not of the real 
 
 
 # Solution
-Before running follow the **Installation Instruction** in 
+Before running follow the [Installation Instruction](docs/installation.md)
