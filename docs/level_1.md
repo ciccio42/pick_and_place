@@ -15,8 +15,9 @@ Questions:
 # Perception Module
 **Goal** - Localize objects in the scene:
 * Idea #1: Canny-Edge on Depth.
-* Idea #2: HSV filter on RGB image. This is the **simplest** solution. However, there are scenes where the object is not completely visible by the camera. 
-* Idea #3: Point-Cloude, use  algoritm to remove the plane. 
+* Idea #2: HSV filter on RGB image. This is the **simplest** solution. However, there are scenes where the object is not completely visible by the camera (the depth has a greater FOV),
+* Idea #3: Point-Cloude, use  algoritm to remove the plane. Then, clustering algorithms to localize objects.  
 
 # Control Module
-
+**Goal** - Implement the motion
+- Defines three primitives (move, approach, pick, move) 
