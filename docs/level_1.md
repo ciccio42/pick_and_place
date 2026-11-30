@@ -14,10 +14,11 @@ Questions:
 
 # Perception Module
 **Goal** - Localize objects in the scene:
-* Idea #1: Canny-Edge on Depth.
+* Idea #1: Canny-Edge on Depth. The main problem here is that the depth is noise on the boarder. We can solve this problem with openening and closin filters.
 * Idea #2: HSV filter on RGB image. This is the **simplest** solution. However, there are scenes where the object is not completely visible by the camera (the depth has a greater FOV),
 * Idea #3: Point-Cloude, use  algoritm to remove the plane. Then, clustering algorithms to localize objects.  
 
 # Control Module
 **Goal** - Implement the motion
 - Defines three primitives (move, approach, pick, move) 
+- About the pick phase there is no assumption on the order. The robot can pick the in the list and the continue untill all objects are picked.
