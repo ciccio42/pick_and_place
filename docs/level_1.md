@@ -21,4 +21,4 @@ Questions:
 # Control Module
 **Goal** - Implement the motion
 - Defines three primitives (move, approach, pick, move) 
-- About the pick phase there is no assumption on the order. The robot can pick the in the list and the continue untill all objects are picked.
+- About the pick phase there is no assumption on the order. The robot can pick the in the list and the continue untill all objects are picked. One reasonable approach is to pick the object that is nearest to the bin. In this way we avoid collision during motion.

@@ -11,9 +11,16 @@ def parse_args():
                         help="offline: no window, images through EGL; online: open the MuJoCo viewer")
     parser.add_argument("--speed", type=float, default=1.0,
                         help="online only: simulated seconds per real second (0 = as fast as possible)")
+    parser.add_argument("--cameras", nargs="*", default=None, choices=["head", "wrist"],
+                        help="online only: draw the cameras' colour images in the viewer, bottom-left. --cameras alone: "
+                             "both (head, wrist); --cameras wrist: only that one; without the flag: none "
+                             "(each image slows the window down)")
     parser.add_argument("--save-images", metavar="DIR", default=None,
                         help="save each scene's initial camera images in DIR/<scene id>/ before running it")
-    return parser.parse_args()
+    args = parser.parse_args()
+    # --cameras alone gives [] -> both cameras; no --cameras gives None -> none
+    args.cameras = [] if args.cameras is None else (args.cameras or ["head", "wrist"])
+    return args
 
 
 def save_initial_images(sim, folder):
@@ -44,7 +51,7 @@ def main():
             if args.save_images is not None:
                 save_initial_images(sim, os.path.join(args.save_images, 
                                                       scene_level["id"]))
-            viewer = attach_viewer(sim, args.speed) if args.render == "online" else None
+            viewer = attach_viewer(sim, args.speed, cameras=args.cameras) if args.render == "online" else None
             try:
                 solution.run(sim)
             except OutOfTime:

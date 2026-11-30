@@ -7,10 +7,8 @@ from utils.kinematics import Kinematics
 
 
 class Controller():
-    TRAVEL_Z = 0.20                 # m, TCP height for the moves between object and bin
     MIN_GRASP_ABOVE_BIN = 0.015     # m, lowest grasp height above the bin's centre height (about the table)
     RELEASE_ABOVE_BIN = 0.06        # m, held object's bottom above the bin's centre height when released
-    GRASP_ORIENTATION_COST = 0.5    # vertical gripper close to the object (see Kinematics)
 
     def __init__(self, sim, debug_dir=None):
         """debug_dir: if given, the camera images are saved there; None (default) saves nothing."""
@@ -50,9 +48,11 @@ class Controller():
         if self.step_count == 0:
             # first step: localize the bin and the objects
             self.bin, self.objects = self.localize()
-            # nearest to the base first; objects without a 3D position cannot be reached
-            self.objects = sorted((o for o in self.objects if o["xyz"] is not None),
-                                  key=lambda o: np.hypot(*o["xyz"][:2]))
+            # nearest to the bin first: the later, farther objects are carried over the ground the earlier ones
+            # have left free. Objects without a 3D position cannot be reached.
+            if self.bin is not None and self.bin["xyz"] is not None:
+                self.objects = sorted((o for o in self.objects if o["xyz"] is not None),
+                                      key=lambda o: np.hypot(*(o["xyz"][:2] - self.bin["xyz"][:2])))
         self.step_count += 1
 
         if self.bin is None or self.bin["xyz"] is None or not self.objects:
@@ -62,25 +62,22 @@ class Controller():
         return True
 
     def pick_and_place(self, obj):
-        """The whole sequence for one object, blocking."""
+        """The four phases for one object, blocking. Returns True if the object was released over the bin."""
         x, y, z = obj["xyz"]
         bx, by, bz = self.bin["xyz"]
         grasp_z = max(z, bz + self.MIN_GRASP_ABOVE_BIN)     # not below the table (the bin's floor is about there)
+        release_z = bz + self.RELEASE_ABOVE_BIN + (grasp_z - bz)
         arm = self.controller
 
-        # 1. Reach: above the object, gripper open
-        arm.open_gripper()
-        if not arm.reach([x, y, self.TRAVEL_Z]):
+        # Phase 1 - Move towards the target object
+        if not arm.move_towards(obj["xyz"]):
             return False
-        # 2. Grasp: down with the gripper vertical, close
-        arm.reach([x, y, grasp_z], orientation_cost=self.GRASP_ORIENTATION_COST)
-        arm.close_gripper()
-        # 3. Lift
-        arm.reach([x, y, self.TRAVEL_Z])
-        # 4. Move to bin
-        arm.reach([bx, by, self.TRAVEL_Z])
-        arm.reach([bx, by, bz + self.RELEASE_ABOVE_BIN + (grasp_z - bz)])
-        # 5. Release, then up again
-        arm.open_gripper()
-        arm.reach([bx, by, self.TRAVEL_Z])
-        return True
+        # Phase 2 - Pre-grasp and pick
+        held = arm.pre_grasp_and_pick(obj["xyz"], grasp_z)
+        # Phase 3 - Lift up (also when the grasp missed: the gripper must leave the object's surroundings)
+        arm.lift_up()
+        if not held:
+            print("   nothing in the gripper")
+            return False
+        # Phase 4 - Place
+        return arm.place(self.bin["xyz"], release_z)

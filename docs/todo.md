@@ -8,10 +8,14 @@
 
 - [] Control module: 
     
-    - [] Phase 1 - Move Towards the target object
+    - [X] Phase 1 - Move Towards the target object
     
-    - [] Phase 2 - Pre-grasp and pick
+    - [X] Phase 2 - Pre-grasp and pick
     
-    - [] Phase 3 - Lift up 
+    - [X] Phase 3 - Lift up 
     
-    - [] Phase 4 - Place
+    - [X] Phase 4 - Place
+
+    - [] Remove initial rotation
+     
+    - [] Implement pre-grasp refinement
