@@ -45,7 +45,8 @@ class Controller():
         b = result["bin"]
         print(f"bin at {None if b is None else b['xyz'].round(3)};\n {len(result['objects'])} objects:")
         for o in result["objects"]:
-            print(f"   at {None if o['xyz'] is None else o['xyz'].round(3)}, hue {o['hue']:.2f}, {o['area']} px")
+            seen = "depth only" if o.get("source") == "depth" else f"hue {o['hue']:.2f}"
+            print(f"   at {None if o['xyz'] is None else o['xyz'].round(3)}, {seen}, {o['area']} px")
         return result["bin"], result["objects"]
 
     def step(self) -> bool:

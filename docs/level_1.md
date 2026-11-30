@@ -17,7 +17,7 @@
 **Goal:** localize the objects in the scene.
 
 - **Idea #1 – Canny edge detection on the depth image.** The main problem is that the depth is noisy at the object borders. This could be mitigated with opening and closing filters.
-- **Idea #2 – HSV filter on the RGB image.** This is the **simplest** solution. However, in some scenes an object is not completely visible in the color camera, because the depth camera has a wider field of view.
+- **Idea #2 – HSV filter on the RGB image.** This is the **simplest** solution. However, in some scenes an object is not completely visible in the color camera, because the depth camera has a wider field of view. Used, together with a depth-only search outside the colour image for those objects (scenario 14).
 - **Idea #3 – Point cloud.** Use an algorithm to remove the table plane, then a clustering algorithm to localize the objects.
 
 ## Control Module
@@ -30,8 +30,9 @@
 
 ## Results over the changes
 
-All numbers are on level 1: 10 scenes, 40 objects, 38 of which the head camera finds. The true object positions are used
-only to count the results, never by the solution.
+All numbers are on level 1: 10 scenes, 40 objects. The head camera's colour image finds 38 of them; with the depth-only
+search outside the colour image (scenario 14), all 40. The true object positions are used only to count the results,
+never by the solution.
 
 ### Grasp: from v1 to the grasp refinement
 
@@ -77,10 +78,13 @@ Full pick and place (grasp, lift, carry, release), 40 objects:
 |---|---|---|---|---|
 | **v1** grasp, joint-space motions, release over the bin's centre pixel | 31/40 | 2 | – | – |
 | **C** grasp, straight lift, carry and release; bin centre from its blob | 37/40 | 0 | 4/38 (max 12 mm) | 29-75 s |
-| **C** grasp, as above; release points inside the bin's footprint | **38/40** | **0** | **1/38** (11 mm) | 29-76 s |
+| **C** grasp, as above; release points inside the bin's footprint | 38/40 | 0 | 1/38 (11 mm) | 29-76 s |
+| **C** grasp, as above; objects outside the colour image found by depth | **40/40** | **0** | – (not measured) | 41-76 s |
 
-- The 2 objects still missing are the 2 the head camera does not find (`pub_L1_03`, `pub_L1_06`): every object found
-  ends in the bin.
+- With release points inside the footprint, the 2 objects still missing were the 2 the head camera's colour image does
+  not find (`pub_L1_03`, a bottle; `pub_L1_06`, a cup): every object found ended in the bin.
+- The depth-only search finds them (14 mm and 6 mm from their true positions, no false object), and every scene puts
+  all its objects in the bin.
 - The objects moved during a place were already in the bin, and stayed in it.
 - One object (not a ball) lies down in the bin.
 
@@ -148,9 +152,13 @@ All numbers are on level 1.
     - *Cause:* releasing next to an object already in the bin; a joint-space motion back up could also sweep the fingers through the bin.
     - *Fix:* release points as far as possible from the objects already released, a vertical descent into the bin and a vertical retreat. 1 place out of 38 moves another object by more than 5 mm (11 mm; it stays in the bin).
 
+14. **Objects outside the colour image.**
+    - *Cause:* the head's colour camera has a narrower field of view than its depth camera. An object near the border of the scene is seen only for a few pixels, or not at all, in the colour image, and the HSV filter misses it (`pub_L1_03`, a bottle; `pub_L1_06`, a cup with 167 px). They were the only 2 objects of level 1 not ending in the bin.
+    - *Fix:* a second search in the depth image alone, only where its rays fall outside the colour image. The points 1-25 cm above the table and away from the robot's base are grouped into connected regions. A group near an object already found in colour is a piece of that object and is dropped. A group near the bin, at its rim's height, is a piece of the bin's wall and is dropped too. The remaining groups are objects without a hue: once the gripper is above one, it is inside the wrist camera's colour image, and the wrist accepts any blob close to it. Found: the bottle (14 mm off) and the cup (6 mm off), no false object. 38/40 → 40/40 in the bin.
+
 ## Still open
 
-- **Object at the edge of the colour image:** the head's colour camera has a narrower field of view than the depth camera. An object visible only for a few pixels is missed (`pub_L1_06`, a cup with 167 px; `pub_L1_03`, a bottle). These are the only 2 objects of level 1 that do not end in the bin.
+- **Depth-only search on the other levels:** not yet checked. On level 3 the belt is a long surface 3 cm above the table that also extends outside the colour image, and parts of it could be taken for objects.
 - **Tall bottles:** the tilt near the cap reaches 19° in one case and the gripper touches the bottle (it is still lifted).
 - **High lift:** where the arm reaches the full lift height, the gripper is tilted by up to 38° (median 19°); the objects stay in the gripper.
 - **Release:** one place out of 38 moves an object already in the bin by 11 mm, and one object lies down in the bin.

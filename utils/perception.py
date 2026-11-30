@@ -42,7 +42,8 @@ class Perception():
         """Reads the camera's images now. Returns (colour image, depth aligned to it, camera pose): depth[v, u] belongs
         to color[v, u]; the pose is computed now, so for the wrist it follows the arm."""
         color = self.sim.color(self.CAMERA)
-        depth = align_depth_to_color(self.sim.depth(self.CAMERA), self.K_depth, self.K_color, color.shape[:2])
+        self.raw_depth = self.sim.depth(self.CAMERA)        # its full field of view, wider than the colour image's
+        depth = align_depth_to_color(self.raw_depth, self.K_depth, self.K_color, color.shape[:2])
         if self.debug_dir is not None:
             save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures}", color, depth)
         self.n_captures += 1
@@ -79,12 +80,21 @@ class HeadPerception(Perception):
     # splitting overlapping objects of one colour (see _split_by_depth)
     SPLIT_CELL_M = 0.005         # m, side of the top-down grid
     SPLIT_CLOSE_CELLS = 1        # cells: closing that bridges the depth noise inside one object
+    # objects outside the colour image, found in the depth image alone (see _depth_only_objects)
+    DEPTH_HEIGHT = (0.01, 0.25)  # m above the table: an object's points (lower: the table, the bin's floor; higher: arm)
+    DEPTH_BASE_CLEAR = 0.15      # m, points closer than this to the robot's base (x, y) belong to the arm
+    DEPTH_MIN_PX = 100           # pixels: smaller groups are noise
+    DEPTH_SAME_OBJECT = 0.05     # m: a group this close to an object found in colour is that object's part
+    DEPTH_BIN_WALL_DIST = 0.22   # m from the bin's centre, and
+    DEPTH_BIN_RIM_TOL = 0.015    # m from its rim height: a group there is a piece of the bin's wall
 
     def localize_objects(self) -> dict:
         """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
         objects. Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's
         fields ("xyz": a point of its visible surface, base frame). The bin also has "footprint": the rectangle it
-        covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across)} in m, or None."""
+        covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across), "top": rim height} in m,
+        or None. Objects outside the colour image, seen only by the depth camera, are added at the end of the list
+        (see _depth_only_objects): they have "source": "depth" and "hue": None."""
         color, depth, pose = self.capture()
         blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
         bin_blob, objects = None, []
@@ -100,13 +110,58 @@ class HeadPerception(Perception):
             # still inside the bin.
             pts, _ = self._points(bin_blob, depth, pose)
             centre, yaw, size = min_area_rectangle(pts[:, :2])
-            bin_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size}
+            bin_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size, "top": float(np.percentile(pts[:, 2], 95))}
         elif bin_blob is not None:
             bin_blob["footprint"] = None
-        result = {"bin": bin_blob, "objects": objects}
         if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, f"{self.CAMERA}_blobs", draw_blobs(color, result))
-        return result
+            save_debug_images(self.debug_dir, f"{self.CAMERA}_blobs", draw_blobs(color, {"bin": bin_blob, "objects": objects}))
+        # objects outside the colour image, which only the (wider) depth camera sees
+        objects += self._depth_only_objects(pose, bin_blob, objects)
+        return {"bin": bin_blob, "objects": objects}
+
+    def _depth_only_objects(self, pose: Pose, bin_blob: dict | None, objects: list[dict]) -> list[dict]:
+        """Objects the colour image cannot see: the depth camera's field of view is wider, so an object near the
+        border of the scene can be in the depth image only. In the depth pixels whose ray falls outside the colour
+        image, the points DEPTH_HEIGHT above the table (its height: the median of the points around the overall
+        median height, the table being most of the image) and not at the robot's base are grouped into connected
+        regions. A group is dropped if it is a piece of an object already found in colour (within DEPTH_SAME_OBJECT),
+        or a piece of the bin's wall (near the bin, at its rim's height). The others are returned as object blobs
+        with "source": "depth", "hue": None, "xyz" (median of the group's points), "z_top", "area", "valid_px"."""
+        depth, Kd, Kc = self.raw_depth, self.K_depth, self.K_color
+        h, w = depth.shape
+        v, u = np.mgrid[0:h, 0:w]
+        uc = (u - Kd[0, 2]) / Kd[0, 0] * Kc[0, 0] + Kc[0, 2]
+        vc = (v - Kd[1, 2]) / Kd[1, 1] * Kc[1, 1] + Kc[1, 2]
+        outside_color = ~((uc >= -0.5) & (uc <= w - 0.5) & (vc >= -0.5) & (vc <= h - 0.5))
+        valid = depth > 0
+        pts = np.zeros((h, w, 3))
+        vv, uu = np.nonzero(valid)
+        pts[vv, uu] = deproject(uu, vv, depth[vv, uu], Kd, pose)
+        z = pts[valid][:, 2]
+        table_z = float(np.median(z[np.abs(z - np.median(z)) < 0.05]))
+        height = pts[..., 2] - table_z
+        candidates = (valid & outside_color & (height > self.DEPTH_HEIGHT[0]) & (height < self.DEPTH_HEIGHT[1])
+                      & (np.hypot(pts[..., 0], pts[..., 1]) > self.DEPTH_BASE_CLEAR))
+        labels, n = ndimage.label(ndimage.binary_opening(candidates, iterations=2))
+        known = [o["xyz"][:2] for o in objects if o.get("xyz") is not None]
+        fp = None if bin_blob is None else bin_blob.get("footprint")
+        found = []
+        for k in range(1, n + 1):
+            m = labels == k
+            if m.sum() < self.DEPTH_MIN_PX:
+                continue
+            p = pts[m]
+            xy, top = np.median(p[:, :2], axis=0), float(np.percentile(p[:, 2], 95))
+            if any(np.hypot(*(xy - q)) < self.DEPTH_SAME_OBJECT for q in known):
+                continue
+            if fp is not None and (np.hypot(*(xy - fp["centre"])) < self.DEPTH_BIN_WALL_DIST
+                                   and abs(top - fp["top"]) < self.DEPTH_BIN_RIM_TOL):
+                continue
+            found.append({"source": "depth", "hue": None, "rgb": None, "area": int(m.sum()), "valid_px": int(m.sum()),
+                          "xyz": np.array([xy[0], xy[1], float(np.median(p[:, 2]))]), "z_top": top,
+                          "mask": np.zeros((h, w), bool), "centroid": None, "bbox": None})
+            known.append(xy)
+        return found
 
     def _merge_into_bin(self, bin_blob: dict, others: list[dict]) -> tuple[dict, list[dict]]:
         """Moves into the bin the blobs of its hue that are pieces of it, cut off by the robot, a shadow or the image
@@ -190,8 +245,8 @@ class WristPerception(Perception):
         # the target's blob: same hue as seen by the head camera, close to where the head camera put it
         candidates = []
         for b in find_blobs(color):
-            if hue_distance(b["hue"], target["hue"]) > self.MAX_HUE_DIFF:
-                continue
+            if target["hue"] is not None and hue_distance(b["hue"], target["hue"]) > self.MAX_HUE_DIFF:
+                continue                # (a target found by depth only has no hue: any blob close to it)
             pts, vu = self._points(b, depth, pose)
             if len(pts) < MIN_AREA:
                 continue
