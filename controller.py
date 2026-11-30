@@ -1,48 +1,45 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 
-from utils.perception import Perception
-from utils.perception_utils import camera_pose, draw_blobs, save_debug_images
+from utils.perception import HeadPerception, WristPerception
 from utils.arm_controller import ArmController
 from utils.kinematics import Kinematics
+from utils.kinematics_utils import down_rotation
+
+if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
+    from env import Sim
 
 
 class Controller():
     MIN_GRASP_ABOVE_BIN = 0.015     # m, lowest grasp height above the bin's centre height (about the table)
     RELEASE_ABOVE_BIN = 0.06        # m, held object's bottom above the bin's centre height when released
 
-    def __init__(self, sim, debug_dir=None):
+    def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
         """debug_dir: if given, the camera images are saved there; None (default) saves nothing."""
         self.sim = sim
         self.step_count = 0
         self.debug_dir = debug_dir
         self.done = False
 
-        # create a perception module instance
-        self.perception_wrist = Perception(K_depth=sim.intrinsics("depth"),
-                                           K_color=sim.intrinsics("color"),
-                                           debug_dir=debug_dir)
-        self.perception_head = Perception(K_depth=sim.intrinsics("depth"),
-                                          K_color=sim.intrinsics("color"),
-                                          debug_dir=debug_dir)
+        # perception: the head camera for the objects and the bin, the wrist camera for the grasp point
+        self.head_perception = HeadPerception(sim, debug_dir=debug_dir)
+        self.wrist_perception = WristPerception(sim, debug_dir=debug_dir)
         self.controller = ArmController(sim, Kinematics(sim.model))
 
-    def localize(self):
+    def localize(self) -> tuple[dict | None, list[dict]]:
         """Finds the bin and the objects in the head camera's images. Returns (bin blob, list of object blobs);
-        each blob's "xyz" is its position in the base frame (see Perception.get_object_positions)."""
-        color_image = self.sim.color(camera="head")
-        depth_image = self.sim.depth(camera="head")
-        result = self.perception_head.get_object_positions(color_image, depth_image, camera_pose(self.sim, "head"))
-
-        if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, "head", color_image, depth_image)
-            save_debug_images(self.debug_dir, "head_blobs", draw_blobs(color_image, result))
+        each blob's "xyz" is its position in the base frame (see HeadPerception.localize_objects)."""
+        result = self.head_perception.localize_objects()
         b = result["bin"]
         print(f"bin at {None if b is None else b['xyz'].round(3)};\n {len(result['objects'])} objects:")
         for o in result["objects"]:
             print(f"   at {None if o['xyz'] is None else o['xyz'].round(3)}, hue {o['hue']:.2f}, {o['area']} px")
         return result["bin"], result["objects"]
 
-    def step(self):
+    def step(self) -> bool:
         """Handles one object per call, blocking: every motion advances the time until it is over.
         The first call localizes the bin and the objects. Returns False when there is nothing left to do."""
         if self.step_count == 0:
@@ -61,23 +58,31 @@ class Controller():
         self.pick_and_place(self.objects.pop(0))
         return True
 
-    def pick_and_place(self, obj):
+    def pick_and_place(self, obj: dict) -> bool:
         """The four phases for one object, blocking. Returns True if the object was released over the bin."""
         x, y, z = obj["xyz"]
         bx, by, bz = self.bin["xyz"]
         grasp_z = max(z, bz + self.MIN_GRASP_ABOVE_BIN)     # not below the table (the bin's floor is about there)
         release_z = bz + self.RELEASE_ABOVE_BIN + (grasp_z - bz)
         arm = self.controller
+        # gripper pointing down, its x axis along the line base -> object (fingers closing across it); same for the bin
+        grasp_R = down_rotation(np.arctan2(y, x))
+        bin_R = down_rotation(np.arctan2(by, bx))
 
         # Phase 1 - Move towards the target object
-        if not arm.move_towards(obj["xyz"]):
+        if not arm.move_towards([x, y, arm.TRAVEL_Z], grasp_R):
             return False
+        
+        
         # Phase 2 - Pre-grasp and pick
-        held = arm.pre_grasp_and_pick(obj["xyz"], grasp_z)
+        grasp_point = self.wrist_perception.localize_grasp_point(obj)
+        
+        # arm.close_gripper()
+        # held = arm.holding()
         # Phase 3 - Lift up (also when the grasp missed: the gripper must leave the object's surroundings)
-        arm.lift_up()
-        if not held:
-            print("   nothing in the gripper")
-            return False
-        # Phase 4 - Place
-        return arm.place(self.bin["xyz"], release_z)
+        # arm.lift_up([x, y, arm.TRAVEL_Z], grasp_R)
+        # if not held:
+        #     print("   nothing in the gripper")
+        #     return False
+        # # Phase 4 - Place
+        # return arm.place([bx, by, release_z], bin_R)

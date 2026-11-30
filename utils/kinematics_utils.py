@@ -4,8 +4,15 @@ utils/kinematics.py.
 
 Frames: positions in the base frame (= MuJoCo world here, x forward, y left, z up, m). The gripper's approach axis is
 link6's +z; the fingers close along link6's y; "yaw" is the direction of link6's x in the horizontal plane."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import mujoco
 import numpy as np
+
+if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
+    from env import Sim
 
 ARM_JOINTS = [f"joint{i}" for i in range(1, 7)]
 HOME = np.array([0.0, 1.2, -1.3, 0.0, 1.0, 0.0])     # env/world.py: the arm's pose at the start of every scene
@@ -23,7 +30,7 @@ def down_rotation(yaw: float) -> np.ndarray:
     return np.column_stack([[c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, -1.0]])
 
 
-def tcp_pose(model, data):
+def tcp_pose(model: mujoco.MjModel, data: mujoco.MjData) -> tuple[np.ndarray, np.ndarray]:
     """Current gripper pose: (position of the centre between the fingertips, rotation of link6), base frame."""
     b = model.body("link6").id
     R = data.xmat[b].reshape(3, 3)
@@ -49,7 +56,8 @@ def quat_from_mat(R: np.ndarray) -> np.ndarray:
 
 # ---------------------------------------------------------------- commands to the robot
 
-def move_joints(sim, q_goal, duration=1.0, tol=2e-3, max_wait=1.0):
+def move_joints(sim: Sim, q_goal: np.ndarray, duration: float = 1.0, tol: float = 2e-3,
+                max_wait: float = 1.0) -> float:
     """Moves the arm to q_goal along a smooth (cubic) joint trajectory of `duration` s, then waits until every joint
     is within `tol` rad of the goal, or max_wait s. Returns the remaining largest joint error (rad)."""
     m, d = sim.model, sim.data
@@ -67,7 +75,7 @@ def move_joints(sim, q_goal, duration=1.0, tol=2e-3, max_wait=1.0):
     return float(np.abs(d.qpos[qadr] - q_goal).max())
 
 
-def set_gripper(sim, opening, wait=0.4):
+def set_gripper(sim: Sim, opening: float, wait: float = 0.4) -> None:
     """Sets ctrl[6] (half of the opening, 0 closed .. 0.035 open) and lets the fingers move for `wait` s."""
     sim.data.ctrl[6] = opening
     sim.step(int(round(wait / STEP_DT)))

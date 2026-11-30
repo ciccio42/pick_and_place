@@ -1,59 +1,52 @@
-"""The perception pipeline: from a camera's colour and depth images to the bin and the objects, in 3D.
-Its stateless building blocks are in utils/perception_utils.py."""
+"""The perception: from a camera's colour and depth images to the bin, the objects and the grasp points, in 3D.
+
+    Perception          a camera of the scene: reads its images, aligns depth to colour, locates blobs in 3D
+    HeadPerception      the egocentric camera, fixed: the bin and the objects, once at the start
+    WristPerception     the wrist camera, moving with the arm: the grasp point of one object, from above it
+
+Their stateless building blocks are in utils/perception_utils.py."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 from scipy import ndimage
 
-from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, deproject, draw_blobs,
+from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, deproject, draw_blobs,
                                     find_blobs, hue_distance, save_debug_images)
+
+if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
+    from env import Sim
+
+Pose = tuple[np.ndarray, np.ndarray]    # (R, t): a camera's rotation and position in the base frame
 
 
 class Perception():
-    # merging the pieces of the bin (see _merge_into_bin)
-    BIN_MAX_GAP_PX = 40          # px, in the image
-    BIN_MAX_DIST_M = 0.2         # m, in 3D: the container is at most 0.26 m wide and at the start no object is over it
-    BIN_MAX_HUE_DIFF = 0.04
-    # splitting overlapping objects of one colour (see _split_by_depth)
-    SPLIT_CELL_M = 0.005         # m, side of the top-down grid
-    SPLIT_CLOSE_CELLS = 1        # cells: closing that bridges the depth noise inside one object
+    """One camera of the scene ("head" or "wrist"): reads its images, aligns the depth to the colour image and
+    locates blobs in 3D, in the base frame. The subclasses add what is specific to each camera."""
 
-    def __init__(self, K_depth: np.ndarray, K_color: np.ndarray, debug_dir: str = None):
-        """K_depth, K_color: sim.intrinsics("depth") and sim.intrinsics("color").
-        debug_dir: if given, the preprocessed images are saved there; None (default) saves nothing."""
-        self.K_depth = K_depth
-        self.K_color = K_color
+    CAMERA: str = ""                    # set by the subclasses
+
+    def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
+        """sim: the scene (images, intrinsics, and the arm's pose for the wrist camera).
+        debug_dir: if given, the images are saved there; None (default) saves nothing."""
+        self.sim = sim
+        self.K_depth = sim.intrinsics("depth")
+        self.K_color = sim.intrinsics("color")
         self.debug_dir = debug_dir
+        self.n_captures = 0
 
-    def get_object_positions(self, color_image: np.ndarray, depth_image: np.ndarray, pose=None):
-        """
-        Finds the objects and the bin in a camera's images with an HSV filter.
-        The largest saturated blob is taken as the bin, the others as objects.
-        pose: (R, t) of the camera in the base frame (see perception_utils.camera_pose); without it only xyz_cam is
-        filled and overlapping objects of one colour are not split.
-        Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's fields.
-        """
-        color_image, depth_image = self._preprocess(color_image, depth_image)
-        blobs = [self._locate(b, depth_image, pose) for b in find_blobs(color_image)]
-        bin_blob, objects = None, []
-        if blobs:                       # largest blob = bin, plus the pieces of it that the filter split off
-            bin_blob, objects = self._merge_into_bin(blobs[0], blobs[1:])
-            bin_blob = self._locate(bin_blob, depth_image, pose)
-        if pose is not None:            # objects of the same colour that overlap in the image: separate them in 3D
-            objects = [self._locate(p, depth_image, pose)
-                       for o in objects for p in self._split_by_depth(o, depth_image, pose)]
-        result = {"bin": bin_blob, "objects": objects}
-
+    def capture(self) -> tuple[np.ndarray, np.ndarray, Pose]:
+        """Reads the camera's images now. Returns (colour image, depth aligned to it, camera pose): depth[v, u] belongs
+        to color[v, u]; the pose is computed now, so for the wrist it follows the arm."""
+        color = self.sim.color(self.CAMERA)
+        depth = align_depth_to_color(self.sim.depth(self.CAMERA), self.K_depth, self.K_color, color.shape[:2])
         if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, "blobs", draw_blobs(color_image, result))
-        return result
+            save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures}", color, depth)
+        self.n_captures += 1
+        return color, depth, camera_pose(self.sim, self.CAMERA)
 
-    def _preprocess(self, color_image: np.ndarray, depth_image: np.ndarray):
-        """Aligns the depth image to the colour image: afterwards depth[v, u] belongs to color[v, u]."""
-        depth_image = align_depth_to_color(depth_image, self.K_depth, self.K_color, color_image.shape[:2])
-        if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, "aligned", color_image, depth_image)
-        return color_image, depth_image
-
-    def _locate(self, blob: dict, depth: np.ndarray, pose=None) -> dict:
+    def _locate(self, blob: dict, depth: np.ndarray, pose: Pose | None = None) -> dict:
         """Adds the blob's 3D position: the centroid pixel's ray, at the median depth of the blob's valid pixels.
         valid_px: pixels with a depth; xyz_cam: in the camera's optical frame; xyz: in the base frame (None without a
         pose). It is a point on the visible surface, not the object's centre."""
@@ -67,7 +60,42 @@ class Perception():
         blob["xyz"] = None if pose is None else pose[0] @ blob["xyz_cam"] + pose[1]
         return blob
 
-    def _merge_into_bin(self, bin_blob: dict, others: list):
+    def _points(self, blob: dict, depth: np.ndarray, pose: Pose) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+        """3D points (N, 3), base frame, of the blob's pixels that have a depth, and those pixels' (v, u)."""
+        v, u = np.nonzero(blob["mask"] & (depth > 0))
+        return deproject(u, v, depth[v, u], self.K_color, pose), (v, u)
+
+
+class HeadPerception(Perception):
+    """The egocentric camera, fixed beside the arm: sees the whole table. Finds the bin and the objects."""
+
+    CAMERA = "head"
+    # merging the pieces of the bin (see _merge_into_bin)
+    BIN_MAX_GAP_PX = 40          # px, in the image
+    BIN_MAX_DIST_M = 0.2         # m, in 3D: the container is at most 0.26 m wide and at the start no object is over it
+    BIN_MAX_HUE_DIFF = 0.04
+    # splitting overlapping objects of one colour (see _split_by_depth)
+    SPLIT_CELL_M = 0.005         # m, side of the top-down grid
+    SPLIT_CLOSE_CELLS = 1        # cells: closing that bridges the depth noise inside one object
+
+    def localize_objects(self) -> dict:
+        """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
+        objects. Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's
+        fields ("xyz": a point of its visible surface, base frame)."""
+        color, depth, pose = self.capture()
+        blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
+        bin_blob, objects = None, []
+        if blobs:                       # largest blob = bin, plus the pieces of it that the filter split off
+            bin_blob, objects = self._merge_into_bin(blobs[0], blobs[1:])
+            bin_blob = self._locate(bin_blob, depth, pose)
+        # objects of the same colour that overlap in the image: separate them in 3D
+        objects = [self._locate(p, depth, pose) for o in objects for p in self._split_by_depth(o, depth, pose)]
+        result = {"bin": bin_blob, "objects": objects}
+        if self.debug_dir is not None:
+            save_debug_images(self.debug_dir, f"{self.CAMERA}_blobs", draw_blobs(color, result))
+        return result
+
+    def _merge_into_bin(self, bin_blob: dict, others: list[dict]) -> tuple[dict, list[dict]]:
         """Moves into the bin the blobs of its hue that are pieces of it, cut off by the robot, a shadow or the image
         border: those within BIN_MAX_GAP_PX of it in the image, or (when both have a 3D position) within
         BIN_MAX_DIST_M of it. Returns (bin blob, remaining blobs)."""
@@ -83,7 +111,7 @@ class Perception():
                 keep.append(b)
         return blob_from_mask(mask, bin_blob), keep
 
-    def _split_by_depth(self, blob: dict, depth: np.ndarray, pose) -> list:
+    def _split_by_depth(self, blob: dict, depth: np.ndarray, pose: Pose) -> list[dict]:
         """Splits a blob that covers several objects of the same colour, one in front of the other in the image.
         Objects stand apart on the table, so seen from above (x, y in the base frame) their points form separate
         groups, while one object (a cup's front rim and inner back wall included) stays one group. The blob's valid
@@ -91,11 +119,9 @@ class Perception():
         MIN_AREA pixels becomes a blob, and the pixels without depth go to the nearest group in the image.
         Returns [blob] when there is nothing to split."""
         cell, close = self.SPLIT_CELL_M, self.SPLIT_CLOSE_CELLS
-        valid = blob["mask"] & (depth > 0)
-        v, u = np.nonzero(valid)
+        pts, (v, u) = self._points(blob, depth, pose)
         if len(v) < 2 * MIN_AREA:
             return [blob]
-        pts = deproject(u, v, depth[v, u], self.K_color, pose)
         ij = np.floor(pts[:, :2] / cell).astype(int)
         ij -= ij.min(axis=0) - close
         grid = np.zeros(ij.max(axis=0) + close + 1, bool)
@@ -113,3 +139,15 @@ class Perception():
         _, (iv, iu) = ndimage.distance_transform_edt(seed == 0, return_indices=True)
         owner = np.where(blob["mask"], seed[iv, iu], 0)
         return [blob_from_mask(owner == g, blob) for g in big]
+
+
+class WristPerception(Perception):
+    """The camera on the wrist, moving with the arm: from above an object, finds where to grasp it."""
+
+    CAMERA = "wrist"
+    MAX_HUE_DIFF = 0.05          # the target's blob has the hue the head camera measured
+    MAX_DIST_M = 0.08            # m, and lies within this distance (x, y) of where the head camera put it
+
+    def localize_grasp_point(self, target: dict) -> dict | None:
+        """"""
+        pass

@@ -49,6 +49,7 @@ python main.py --levels 1 2          # levels 1 and 2
 | `--cameras [head] [wrist]` | none | with `--render online`: draws the cameras' colour images in the viewer, bottom-left. `--cameras` alone: both; `--cameras wrist`: only the wrist's. Each image slows the window down |
 | `--speed X` | `1.0` | with `--render online`: simulated seconds per real second, e.g. `2` for twice real time, `0` for as fast as possible |
 | `--save-images DIR` | none | before running each scene, saves its initial camera images (colour, depth, depth aligned to colour, for `head` and `wrist`) in `DIR/<scene id>/` |
+| `--step` | off | debug: waits for Enter in the terminal before every motion of the arm and of the gripper; type `c` and Enter to continue without pauses. Simulated time does not advance while waiting. Best with `--render online` |
 
 Examples:
 
@@ -56,6 +57,8 @@ Examples:
 python main.py --levels 1 --render online             # watch level 1 in real time
 python main.py --levels 1 --render online --speed 0   # watch it as fast as possible
 python main.py --levels 1 --save-images tmp/initial   # also save the initial images (tmp/ is not committed)
+python main.py --levels 1 --render online --cameras "head"
+python main.py --levels 1 --render online --step      # one motion per Enter
 ```
 
 `main.py` sets `MUJOCO_GL` itself (`egl` offline, `glfw` online) before importing `env`, so it does not need to be

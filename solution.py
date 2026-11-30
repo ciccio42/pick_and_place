@@ -4,7 +4,7 @@ from controller import Controller
 import os
 from PIL import Image
 
-def run(env: Sim = None):
+def run(env: Sim | None = None) -> None:
 
     if env is None:
         raise ValueError("Please provide a valid Sim environment.")

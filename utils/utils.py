@@ -1,9 +1,20 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import time
 
 import numpy as np
 
+if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
+    from env import Sim
+    from collections.abc import Sequence
 
-def attach_viewer(sim, speed, cameras=(), camera_fps=10.0, camera_scale=2):
+    import mujoco.viewer
+
+
+def attach_viewer(sim: Sim, speed: float, cameras: Sequence[str] = (), camera_fps: float = 10.0,
+                  camera_scale: int = 2) -> mujoco.viewer.Handle:
     """Opens the MuJoCo viewer on sim and wraps sim.step so that the window follows the simulation.
     env/ is not modified: only this Sim instance's step is replaced.
 
@@ -25,7 +36,7 @@ def attach_viewer(sim, speed, cameras=(), camera_fps=10.0, camera_scale=2):
     last_sync = [0.0]
     last_images = [-np.inf]
 
-    def show_cameras():
+    def show_cameras() -> None:
         overlays, x = [], 0
         for cam in cameras:
             img = np.ascontiguousarray(sim.color(cam)[::camera_scale, ::camera_scale])
@@ -34,7 +45,7 @@ def attach_viewer(sim, speed, cameras=(), camera_fps=10.0, camera_scale=2):
             x += w
         viewer.set_images(overlays)
 
-    def step_and_show(n=1):
+    def step_and_show(n: int = 1) -> None:
         step(n)
         if not viewer.is_running():         # window closed: keep simulating without it
             return
@@ -49,12 +60,16 @@ def attach_viewer(sim, speed, cameras=(), camera_fps=10.0, camera_scale=2):
             ahead = (sim.time - start["sim"]) / speed - (now - start["wall"])
             if ahead > 0:
                 time.sleep(ahead)
+            elif ahead < -0.1:
+                # Behind real time (a pause at an input() prompt, or slow rendering): do not catch up by running
+                # fast, which would make the arm jump; restart the pacing from here.
+                start["wall"], start["sim"] = now, sim.time
 
     sim.step = step_and_show
     return viewer
 
 
-def close_viewer(viewer):
+def close_viewer(viewer: mujoco.viewer.Handle) -> None:
     """Closes the window and waits for its thread: exiting while it is still shutting down crashes the process."""
     viewer.close()
     for thread in viewer.threads:

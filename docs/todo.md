@@ -19,3 +19,5 @@
     - [] Remove initial rotation
      
     - [] Implement pre-grasp refinement
+
+    - [] Implement placing in free-spot

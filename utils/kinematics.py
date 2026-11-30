@@ -4,6 +4,8 @@ pose (centre between the fingertips, base frame) to the six joint angles.
 Inverse kinematics is a bounded nonlinear least-squares problem solved with mujoco.minimize.least_squares
 (Levenberg-Marquardt, the approach of MuJoCo's IK tutorial), with analytic Jacobians (mj_jac, mjd_subQuat).
 No external IK library. Constants and stateless helpers are in utils/kinematics_utils.py."""
+from __future__ import annotations
+
 import io
 
 import mujoco
@@ -27,7 +29,7 @@ class Kinematics:
     A low orientation_cost keeps the position exact and lets the gripper tilt; a high one (e.g. 0.5) keeps it
     vertical, for the grasp pose low over the object where the exact pose is reachable. Check the returned errors."""
 
-    def __init__(self, model, orientation_cost=0.03, posture_cost=1e-3):
+    def __init__(self, model: mujoco.MjModel, orientation_cost: float = 0.03, posture_cost: float = 1e-3) -> None:
         self.model = model
         self.data = mujoco.MjData(model)
         self.qadr = np.array([model.joint(j).qposadr[0] for j in ARM_JOINTS])
@@ -37,13 +39,15 @@ class Kinematics:
         self.orientation_cost = orientation_cost
         self.posture_cost = posture_cost
 
-    def forward(self, q):
+    def forward(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Forward kinematics: (TCP position, link6 rotation) in the base frame for the six joint angles q."""
         self.data.qpos[self.qadr] = q
         mujoco.mj_kinematics(self.model, self.data)
         return tcp_pose(self.model, self.data)
 
-    def solve(self, qpos, position, yaw=0.0, rotation=None, q_start=None, orientation_cost=None, max_iter=100):
+    def solve(self, qpos: np.ndarray, position: np.ndarray, yaw: float = 0.0, rotation: np.ndarray | None = None,
+              q_start: np.ndarray | None = None, orientation_cost: float | None = None,
+              max_iter: int = 100) -> tuple[np.ndarray, float, float]:
         """Inverse kinematics: joint angles that bring the gripper to `position` with rotation `rotation` (default:
         pointing down at `yaw`). qpos: the full current sim.data.qpos (only the arm's entries change, on the private
         copy); q_start: initial guess for the six joints (default: their current value); orientation_cost: for this
@@ -62,7 +66,7 @@ class Kinematics:
         p, R = self.forward(x)
         return x.copy(), float(np.linalg.norm(p - position)), rotation_angle(R_goal, R)
 
-    def _residual(self, x, position, quat_goal, w_rot):
+    def _residual(self, x: np.ndarray, position: np.ndarray, quat_goal: np.ndarray, w_rot: float) -> np.ndarray:
         """x: (6, k) joint angles, one column per point (minimize evaluates several at once). Returns (15, k)."""
         out = []
         for q in x.T:
@@ -72,7 +76,7 @@ class Kinematics:
             out.append(np.concatenate([p - position, w_rot * rot, self.posture_cost * (q - HOME)]))
         return np.stack(out, axis=1)
 
-    def _jacobian(self, x, position, quat_goal, w_rot):
+    def _jacobian(self, x: np.ndarray, position: np.ndarray, quat_goal: np.ndarray, w_rot: float) -> np.ndarray:
         """Analytic Jacobian (15, 6) of the residual at one point x (6, 1)."""
         p, R = self.forward(x[:, 0])
         mujoco.mj_comPos(self.model, self.data)

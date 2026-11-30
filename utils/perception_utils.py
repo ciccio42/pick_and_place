@@ -1,11 +1,18 @@
 """Stateless helpers for the perception: camera geometry, the HSV colour filter, blobs and debug images.
 The pipeline that uses them is the Perception class in utils/perception.py."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import json
 import os
 
 import numpy as np
 from PIL import Image
 from scipy import ndimage
+
+if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
+    from env import Sim
 
 # HSV thresholds (0-1 scale), measured on the example scenes: table, robot, belt and background have saturation
 # <= 0.13, the container and the objects >= 0.56. V removes the almost black pixels, where hue is meaningless.
@@ -15,7 +22,7 @@ MIN_AREA = 150          # pixels: smaller blobs are noise or slivers of an objec
 
 # ---------------------------------------------------------------- camera geometry
 
-def camera_pose(sim, camera: str):
+def camera_pose(sim: Sim, camera: str) -> tuple[np.ndarray, np.ndarray]:
     """Rotation (columns: optical x right, y down, z forward) and position of a camera in the base frame.
     From env/cameras.json, as env/world.py mounts them: "head" is fixed in the base frame, "wrist" is in link6's frame,
     so its pose follows the arm's current joint angles (which the robot knows)."""
@@ -31,7 +38,8 @@ def camera_pose(sim, camera: str):
     return R, t
 
 
-def deproject(u, v, z, K: np.ndarray, pose=None) -> np.ndarray:
+def deproject(u: np.ndarray | float, v: np.ndarray | float, z: np.ndarray | float, K: np.ndarray,
+              pose: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
     """Pixels (u, v) at depth z (m, along the optical axis) -> 3D points, (N, 3) or (3,) for scalars.
     In the camera's optical frame, or in the base frame if the camera's pose (R, t) is given."""
     u, v, z = np.asarray(u, float), np.asarray(v, float), np.asarray(z, float)
@@ -40,7 +48,7 @@ def deproject(u, v, z, K: np.ndarray, pose=None) -> np.ndarray:
 
 
 def align_depth_to_color(depth: np.ndarray, K_depth: np.ndarray, K_color: np.ndarray,
-                         color_shape: tuple = (480, 848)) -> np.ndarray:
+                         color_shape: tuple[int, int] = (480, 848)) -> np.ndarray:
     """Resamples a depth image onto the colour image's pixels: out[v, u] is the depth (m) seen by colour pixel (u, v).
 
     In this cell each camera's depth and colour streams share position and orientation (env/world.py mounts both on
@@ -91,7 +99,7 @@ def hue_classes(hue: np.ndarray, mask: np.ndarray, min_count: int = MIN_AREA, bi
     return out
 
 
-def blob_from_mask(mask: np.ndarray, base: dict = None) -> dict:
+def blob_from_mask(mask: np.ndarray, base: dict | None = None) -> dict:
     """A blob dict for `mask`, recomputing its pixel geometry (mask, area, centroid, bbox); the other fields
     (hue, rgb, ...) are copied from `base`, if given."""
     v, u = np.nonzero(mask)
@@ -99,7 +107,7 @@ def blob_from_mask(mask: np.ndarray, base: dict = None) -> dict:
                 bbox=(int(u.min()), int(v.min()), int(u.max()), int(v.max())))
 
 
-def find_blobs(color: np.ndarray, min_area: int = MIN_AREA) -> list:
+def find_blobs(color: np.ndarray, min_area: int = MIN_AREA) -> list[dict]:
     """Connected saturated regions of the colour image, one colour each, largest first. Each blob is a dict:
     mask (bool image), area (px), centroid (u, v), bbox (u0, v0, u1, v1), hue (median, 0-1), rgb (median).
     Two touching objects of the same colour stay one blob."""
@@ -130,8 +138,8 @@ def depth_to_uint8(depth: np.ndarray, max_depth: float = 1.5) -> np.ndarray:
     return (np.clip(depth / max_depth, 0, 1) * 255).astype(np.uint8)
 
 
-def save_debug_images(folder: str, prefix: str, color: np.ndarray = None, depth: np.ndarray = None,
-                      max_depth: float = 1.5):
+def save_debug_images(folder: str, prefix: str, color: np.ndarray | None = None, depth: np.ndarray | None = None,
+                      max_depth: float = 1.5) -> None:
     """Saves <folder>/<prefix>_color.png and <prefix>_depth.png (depth as greyscale, see depth_to_uint8)."""
     os.makedirs(folder, exist_ok=True)
     if color is not None:
