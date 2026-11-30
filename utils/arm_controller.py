@@ -37,6 +37,8 @@ class ArmController():
     # frame, gripper body's collision capsule up to 59.7 mm, TCP at 120 mm): contact pads 6 cm long.
     FINGER_CONTACT_ABOVE_TCP = 0.045    # m, upper end of the pads above the TCP (the body ends ~0.06 above it)
     FINGERTIP_BELOW_TCP = 0.015         # m, fingertips below the TCP: the lowest TCP height above the table
+    BODY_ABOVE_TCP = 0.06               # m, the gripper's body (collision capsule) starts this far above the TCP
+    FINGER_HALF_SPAN = 0.040            # m, open fingers' pads reach this far from the TCP across the fingers (+-15 mm along)
     EMPTY_GRASP = 0.004             # m, finger opening below which nothing is held
     LIFT_STEP = 0.02                # m, lift_up: lower the target by this much while it is out of reach
     STEP_BY_STEP = False            # debug: wait for Enter before every motion of the arm and of the gripper
@@ -139,7 +141,9 @@ class ArmController():
                the object's bottom stays above the other objects, while a joint-space motion could dip on the way.
                If a point of that line is out of reach, lower heights are tried (LIFT_STEP at a time, down to min_z,
                default TRAVEL_Z), and as a last resort a joint-space motion at TRAVEL_Z;
-            2. straight down to `position`; 3. open the gripper; 4. straight up again to the carrying height, so that
+            2. straight down to `position`, the gripper as vertical as the arm allows (GRASP_ORIENTATION_COST: a
+               tilted gripper swings a long held object into the bin's walls); 3. open the gripper; 4. straight up
+               again to the carrying height, so that
                the fingers leave the bin without touching what is in it.
         `orientation` is kept throughout. Returns False if the bin could not be reached (the object is then still
         in the gripper)."""
@@ -156,7 +160,7 @@ class ArmController():
         if not carried and not self.reach([position[0], position[1], self.TRAVEL_Z], orientation):
             return False
         carry_z = self.tcp()[0][2]
-        if not self.move_straight(position, orientation):
+        if not self.move_straight(position, orientation, orientation_cost=self.GRASP_ORIENTATION_COST):
             print("   place: the release pose is out of reach, releasing from here")
         self.open_gripper()
         self.move_straight(np.array([position[0], position[1], carry_z]), orientation)

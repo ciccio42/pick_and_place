@@ -119,6 +119,22 @@ class HeadPerception(Perception):
         objects += self._depth_only_objects(pose, bin_blob, objects)
         return {"bin": bin_blob, "objects": objects}
 
+    def bin_contents(self, footprint: dict, wall: float = 0.005, max_height: float = 0.12) -> np.ndarray:
+        """What is in the bin now: the 3D points (N, 3), base frame, of a fresh depth image of the head camera that fall
+        inside the bin's footprint, `wall` inside its outer edges (so not on its walls), and below max_height above
+        the bin's rim (higher points are the arm, if it is over the bin). Its floor and whatever stands on it."""
+        self.capture()
+        depth, Kd = self.raw_depth, self.K_depth
+        pose = camera_pose(self.sim, self.CAMERA)
+        v, u = np.nonzero(depth > 0)
+        pts = deproject(u, v, depth[v, u], Kd, pose)
+        c, s = np.cos(footprint["yaw"]), np.sin(footprint["yaw"])
+        rel = pts[:, :2] - footprint["centre"]
+        along, across = rel @ [c, s], rel @ [-s, c]
+        inside = ((np.abs(along) < footprint["size"][0] / 2 - wall) & (np.abs(across) < footprint["size"][1] / 2 - wall)
+                  & (pts[:, 2] < footprint["top"] + max_height))
+        return pts[inside]
+
     def _depth_only_objects(self, pose: Pose, bin_blob: dict | None, objects: list[dict]) -> list[dict]:
         """Objects the colour image cannot see: the depth camera's field of view is wider, so an object near the
         border of the scene can be in the depth image only. In the depth pixels whose ray falls outside the colour

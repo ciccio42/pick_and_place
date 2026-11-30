@@ -20,4 +20,4 @@
      
     - [X] Implement pre-grasp refinement
 
-    - [] Implement placing in free-spot
+    - [X] Implement placing in free-spot
