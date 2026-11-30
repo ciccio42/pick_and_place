@@ -8,6 +8,7 @@ from utils.perception import HeadPerception, WristPerception
 from utils.arm_controller import ArmController
 from utils.kinematics import Kinematics
 from utils.kinematics_utils import down_rotation
+from env.sim import MIN_RANGE, MAX_RANGE, BASELINE
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -16,9 +17,13 @@ if TYPE_CHECKING:                   # only for the type hints: importing env set
 class Controller():
     MIN_GRASP_ABOVE_BIN = 0.015     # m, lowest grasp height above the bin's centre height (about the table)
     RELEASE_ABOVE_BIN = 0.06        # m, held object's bottom above the bin's centre height when released
+    DEBUG_DIR: str | None = None    # debug: where to save the camera images when no debug_dir is passed (main.py)
+    
 
     def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
-        """debug_dir: if given, the camera images are saved there; None (default) saves nothing."""
+        """debug_dir: if given, the camera images the perception uses are saved there; None (default): DEBUG_DIR,
+        which main.py sets with --save-images; if that is None too, nothing is saved."""
+        debug_dir = debug_dir if debug_dir is not None else self.DEBUG_DIR
         self.sim = sim
         self.step_count = 0
         self.debug_dir = debug_dir
@@ -70,12 +75,18 @@ class Controller():
         bin_R = down_rotation(np.arctan2(by, bx))
 
         # Phase 1 - Move towards the target object
-        if not arm.move_towards([x, y, arm.TRAVEL_Z], grasp_R):
+        if not arm.move_towards([x, y, z+MIN_RANGE], grasp_R):
             return False
         
+        # Phase 2 - Pre-grasp
+        result = self.wrist_perception.localize_grasp_point(obj)
         
-        # Phase 2 - Pre-grasp and pick
-        grasp_point = self.wrist_perception.localize_grasp_point(obj)
+        # Phase 2.1 - Move towards the grasp point
+        table_z = result["table_z"] if result["table_z"] is not None else bz   # measured around the object
+        if result["yaw"] is not None:       # rectangular top (block): fingers parallel to its sides
+            grasp_R = down_rotation(result["yaw"])
+        if not arm.pre_grasp(result["position"], grasp_R, table_z=table_z):
+            return False
         
         # arm.close_gripper()
         # held = arm.holding()

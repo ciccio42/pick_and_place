@@ -48,7 +48,7 @@ python main.py --levels 1 2          # levels 1 and 2
 | `--render offline\|online` | `offline` | `offline`: no window, camera images rendered off screen with EGL. `online`: opens the MuJoCo viewer on each scene, which follows the simulation (needs a display) |
 | `--cameras [head] [wrist]` | none | with `--render online`: draws the cameras' colour images in the viewer, bottom-left. `--cameras` alone: both; `--cameras wrist`: only the wrist's. Each image slows the window down |
 | `--speed X` | `1.0` | with `--render online`: simulated seconds per real second, e.g. `2` for twice real time, `0` for as fast as possible |
-| `--save-images DIR` | none | before running each scene, saves its initial camera images (colour, depth, depth aligned to colour, for `head` and `wrist`) in `DIR/<scene id>/` |
+| `--save-images DIR` | none | saves the camera images the solution uses in `DIR/<scene id>/`: `head_0_color.png` / `head_0_depth.png` (head camera at the localization, depth aligned to colour), `head_blobs_color.png` (bin in blue, objects in magenta), `wrist_<n>_color.png` / `wrist_<n>_depth.png` (every wrist camera reading). Saving does not change what the solution sees |
 | `--step` | off | debug: waits for Enter in the terminal before every motion of the arm and of the gripper; type `c` and Enter to continue without pauses. Simulated time does not advance while waiting. Best with `--render online` |
 
 Examples:
@@ -56,7 +56,7 @@ Examples:
 ```bash
 python main.py --levels 1 --render online             # watch level 1 in real time
 python main.py --levels 1 --render online --speed 0   # watch it as fast as possible
-python main.py --levels 1 --save-images tmp/initial   # also save the initial images (tmp/ is not committed)
+python main.py --levels 1 --save-images tmp/images    # also save the camera images (tmp/ is not committed)
 python main.py --levels 1 --render online --cameras "head"
 python main.py --levels 1 --render online --step      # one motion per Enter
 ```

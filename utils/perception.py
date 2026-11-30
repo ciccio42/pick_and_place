@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy import ndimage
+import cv2
 
-from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, deproject, draw_blobs,
-                                    find_blobs, hue_distance, save_debug_images)
+from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, circle_fit, deproject,
+                                    draw_blobs, find_blobs, hsv_mask, hue_distance, save_debug_images)
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -147,7 +148,101 @@ class WristPerception(Perception):
     CAMERA = "wrist"
     MAX_HUE_DIFF = 0.05          # the target's blob has the hue the head camera measured
     MAX_DIST_M = 0.08            # m, and lies within this distance (x, y) of where the head camera put it
+    TOP_TOL = 0.005              # m, the top surface: points within this much of the blob's highest point
+    MIN_TOP_PX = 20              # pixels needed on the top surface
+    TABLE_RING_PX = (10, 30)     # px, the ring around the target's blob where the table's height is measured
+    ROUND_RATIO = 1.15           # top surfaces whose bounding rectangles vary less than this with the angle are round
+    RING_RESIDUAL = 0.2          # a top whose points lie on a circle (residual / radius below this) is a ring: a cup's rim
 
     def localize_grasp_point(self, target: dict) -> dict | None:
-        """"""
-        pass
+        """Finds `target` (an object blob of HeadPerception: its "hue" and "xyz" are used) in the wrist camera's
+        images and returns the centre of its top surface, e.g. a bottle's cap, or None if it is not seen:
+            position   [x, y, z] of the centre of the top surface, base frame (m)
+            top_px     pixels of the top surface
+            table_z    height (m) of the surface the object stands on, measured around it (None if not seen)
+            yaw        direction (rad) of the top's longer side, for a rectangular top (a block): a gripper with
+                       down_rotation(yaw) has its fingers parallel to the top's sides and closes across the
+                       shorter one; None for a round top (bottle cap, cup rim, ball), where any direction fits
+            size       (longer, shorter) side of the top's rectangle (m)
+            blob       the target's blob in the wrist image
+        The top surface is made of the blob's points with the minimum depth seen from above: those within TOP_TOL of
+        its highest point (a robust maximum, the 99th percentile, so that a few noisy pixels do not set it). Depth
+        along the camera's own axis would not do: the wrist camera looks 10-25 degrees off the vertical, so the
+        points closest to it are the near side of the top (a cup's near rim, a block's near edge), not its centre.
+        The depth camera measures nothing closer than 0.195 m: the camera must be at least that far from the top,
+        otherwise the top has no depth and what is found is a lower part of the object."""
+        # get the current wrist camera's images
+        print("Localizing the grasp point")
+        color, depth, pose = self.capture()
+
+        # the target's blob: same hue as seen by the head camera, close to where the head camera put it
+        candidates = []
+        for b in find_blobs(color):
+            if hue_distance(b["hue"], target["hue"]) > self.MAX_HUE_DIFF:
+                continue
+            pts, vu = self._points(b, depth, pose)
+            if len(pts) < MIN_AREA:
+                continue
+            dist = np.hypot(*(np.median(pts[:, :2], axis=0) - target["xyz"][:2]))
+            if dist < self.MAX_DIST_M:
+                candidates.append((dist, b, pts, vu))
+        if not candidates:
+            return None
+        _, blob, pts, (v, u) = min(candidates, key=lambda c: c[0])
+
+        # top surface: minimum depth seen from above, i.e. the highest points
+        z = pts[:, 2]
+        top = z >= np.percentile(z, 99) - self.TOP_TOL
+        if top.sum() < self.MIN_TOP_PX:
+            return None
+        xy = pts[top][:, :2]
+        centre, radius, residual = circle_fit(xy)
+        if residual < self.RING_RESIDUAL * radius:
+            # a ring, i.e. a cup's rim: the depth camera drops the pixels at depth jumps, so only arcs of the thin rim
+            # are measured and their median leans towards them; the centre of the circle through them does not
+            position, yaw, size = np.array([*centre, np.median(pts[top][:, 2])]), None, (2 * radius, 2 * radius)
+        else:
+            # a filled top (bottle cap, ball, block): its median, and the orientation of its rectangle
+            position = np.median(pts[top], axis=0)
+            yaw, size = self._top_orientation(xy)
+        result = {"position": position, "top_px": int(top.sum()), "blob": blob,
+                  "table_z": self._surface_height(blob, color, depth, pose), "yaw": yaw, "size": size}
+
+        if self.debug_dir is not None:
+            top_mask = np.zeros(blob["mask"].shape, bool)
+            top_mask[v[top], u[top]] = True
+            save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures - 1}_top",
+                              draw_blobs(color, {"bin": None, "objects": [blob_from_mask(top_mask, blob)]}))
+        return result
+
+    def _surface_height(self, blob: dict, color: np.ndarray, depth: np.ndarray, pose: Pose) -> float | None:
+        """Height (m) of the surface around `blob`: the median height of the points in a ring TABLE_RING_PX pixels
+        around it that belong to no saturated blob (not an object, not the bin). It is the table, or the belt, where
+        the object stands, measured right there: the bin's own height is no estimate of it (a box's walls are high)."""
+        near = ndimage.binary_dilation(blob["mask"], iterations=self.TABLE_RING_PX[1])
+        inner = ndimage.binary_dilation(blob["mask"], iterations=self.TABLE_RING_PX[0])
+        ring = near & ~inner & ~hsv_mask(color) & (depth > 0)
+        if ring.sum() < MIN_AREA:
+            return None
+        v, u = np.nonzero(ring)
+        return float(np.median(deproject(u, v, depth[v, u], self.K_color, pose)[:, 2]))
+
+    def _top_orientation(self, xy: np.ndarray) -> tuple[float | None, tuple[float, float]]:
+        """Orientation of a top surface seen from above (points xy, base frame): its minimum-area bounding rectangle,
+        searched every degree over 90 degrees (extents between the 2nd and 98th percentile, robust to noise). The
+        smallest rectangle is aligned with a rectangular top's sides, also when they are almost equal (a square
+        block), where the principal axes would be ambiguous. Returns (direction of the longer side, or None when the
+        top is round, i.e. the rectangle's area hardly changes with the angle; (longer side, shorter side))."""
+        best, areas = None, []
+        for a in np.radians(np.arange(0, 90, 1.0)):
+            c, s = np.cos(a), np.sin(a)
+            u, v = xy @ [c, s], xy @ [-s, c]
+            eu, ev = np.subtract(*np.percentile(u, [98, 2])), np.subtract(*np.percentile(v, [98, 2]))
+            areas.append(eu * ev)
+            if best is None or eu * ev < best[0]:
+                best = (eu * ev, a, eu, ev)
+        _, a, eu, ev = best
+        size = (float(max(eu, ev)), float(min(eu, ev)))
+        if max(areas) / min(areas) < self.ROUND_RATIO:
+            return None, size
+        return float(a if eu >= ev else a + np.pi / 2), size

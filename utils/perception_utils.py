@@ -130,6 +130,16 @@ def hue_distance(a: float, b: float) -> float:
     return min(d, 1 - d)
 
 
+
+def circle_fit(xy: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Least-squares circle through 2D points (algebraic fit): (centre, radius, residual), the residual being the
+    standard deviation of the points' distances from the circle. Partial arcs give the full circle's centre."""
+    A = np.column_stack([2 * xy, np.ones(len(xy))])
+    (cx, cy, c), *_ = np.linalg.lstsq(A, (xy ** 2).sum(axis=1), rcond=None)
+    radius = float(np.sqrt(max(c + cx ** 2 + cy ** 2, 0.0)))
+    residual = float(np.std(np.hypot(xy[:, 0] - cx, xy[:, 1] - cy) - radius))
+    return np.array([cx, cy]), radius, residual
+
 # ---------------------------------------------------------------- debug images
 
 def depth_to_uint8(depth: np.ndarray, max_depth: float = 1.5) -> np.ndarray:

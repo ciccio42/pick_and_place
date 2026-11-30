@@ -34,7 +34,7 @@ def tcp_pose(model: mujoco.MjModel, data: mujoco.MjData) -> tuple[np.ndarray, np
     """Current gripper pose: (position of the centre between the fingertips, rotation of link6), base frame."""
     b = model.body("link6").id
     R = data.xmat[b].reshape(3, 3)
-    return data.xpos[b] + R @ TCP_OFFSET, R
+    return data.xpos[b] + R @ TCP_OFFSET, R.copy()        # a copy: data.xmat changes as the arm moves
 
 
 def tilt(R: np.ndarray) -> float:
@@ -73,6 +73,29 @@ def move_joints(sim: Sim, q_goal: np.ndarray, duration: float = 1.0, tol: float 
             break
         sim.step(5)
     return float(np.abs(d.qpos[qadr] - q_goal).max())
+
+
+def move_through(sim: Sim, waypoints: np.ndarray, duration: float = 1.0, tol: float = 2e-3,
+                 max_wait: float = 1.0) -> float:
+    """Moves the arm through joint waypoints (n, 6), the first being the current angles, in one smooth (cubic) motion
+    of `duration` s: the position along the waypoints follows the cubic profile, and the angles are interpolated
+    linearly between consecutive waypoints. Then waits until every joint is within `tol` rad of the last waypoint,
+    or max_wait s. Returns the remaining largest joint error (rad)."""
+    m, d = sim.model, sim.data
+    qadr = [m.joint(j).qposadr[0] for j in ARM_JOINTS]
+    qs = np.asarray(waypoints, float)
+    n = max(1, int(round(duration / STEP_DT)))
+    for k in range(1, n + 1):
+        s = k / n
+        u = (3 * s**2 - 2 * s**3) * (len(qs) - 1)
+        i = min(int(u), len(qs) - 2)
+        d.ctrl[:6] = qs[i] + (u - i) * (qs[i + 1] - qs[i])
+        sim.step(1)
+    for _ in range(int(max_wait / STEP_DT / 5)):
+        if np.abs(d.qpos[qadr] - qs[-1]).max() < tol:
+            break
+        sim.step(5)
+    return float(np.abs(d.qpos[qadr] - qs[-1]).max())
 
 
 def set_gripper(sim: Sim, opening: float, wait: float = 0.4) -> None:

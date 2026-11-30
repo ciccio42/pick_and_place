@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from utils.kinematics import Kinematics
-from utils.kinematics_utils import (ARM_JOINTS, GRIPPER_CLOSED, GRIPPER_OPEN, HOME, move_joints, set_gripper, tcp_pose,
-                                    tilt)
+from utils.kinematics_utils import (ARM_JOINTS, GRIPPER_CLOSED, GRIPPER_OPEN, HOME, move_joints, move_through,
+                                    set_gripper, tcp_pose, tilt)
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -27,6 +27,14 @@ class ArmController():
 
     TRAVEL_Z = 0.20                 # m, TCP height for the moves above the table
     GRASP_ORIENTATION_COST = 0.5    # vertical gripper close to the object (see Kinematics)
+    ORIENTATION_MARGIN = np.radians(2.0)    # move_to: IK solutions this close to the best orientation are equivalent
+    PATH_STEP = 0.01                # m, distance between the IK points of a straight motion (move_straight)
+    STRAIGHT_SPEED = 0.10           # m/s, TCP speed along a straight motion
+    MIN_STRAIGHT_DURATION = 0.5     # s
+    # The fingers along the approach axis, from the TCP (model: link7/link8 contact boxes from 75 to 135 mm in link6's
+    # frame, gripper body's collision capsule up to 59.7 mm, TCP at 120 mm): contact pads 6 cm long.
+    FINGER_CONTACT_ABOVE_TCP = 0.045    # m, upper end of the pads above the TCP (the body ends ~0.06 above it)
+    FINGERTIP_BELOW_TCP = 0.015         # m, fingertips below the TCP: the lowest TCP height above the table
     EMPTY_GRASP = 0.004             # m, finger opening below which nothing is held
     STEP_BY_STEP = False            # debug: wait for Enter before every motion of the arm and of the gripper
 
@@ -66,9 +74,28 @@ class ArmController():
         self.open_gripper()
         return self.reach(position, orientation)
 
-    def pre_grasp(self, depth_image: np.ndarray) -> bool:
-        pass
-        
+    def pre_grasp(self, position: np.ndarray, orientation: np.ndarray, table_z: float) -> bool:
+        """Phase 2: brings the gripper down around the object, ready to close.
+        position: the grasp point, i.e. the centre of the object's top (x, y, z_top), e.g. from
+        WristPerception.localize_grasp_point; orientation: the gripper's rotation; table_z: the table's height (m).
+
+        The TCP goes to x, y and to grasp_z = max(z_top - FINGER_CONTACT_ABOVE_TCP, table_z + FINGERTIP_BELOW_TCP):
+        the object's top reaches the upper end of the fingers' contact pads, so the whole 6 cm of pads hold the
+        object while the gripper's body (which ends 60 mm above the TCP) stays 15 mm above the top; for an object lower
+        than that, the fingertips stop just above the table.
+        Two straight motions (move_straight): first horizontally, at the current height, to the vertical over the
+        grasp point (and to `orientation`); then straight down to grasp_z. All along, the gripper is as vertical as
+        the arm allows (GRASP_ORIENTATION_COST; a slight tilt only where vertical is out of reach, i.e. with the TCP
+        above ~0.13 m, as joint5 stops at +-70 deg), so the fingers come down parallel to the object's sides instead
+        of sweeping in from one side. Returns False if a motion is out of reach."""
+        grasp_z = max(position[2] - self.FINGER_CONTACT_ABOVE_TCP, table_z + self.FINGERTIP_BELOW_TCP)
+        p, R = self.tcp()
+        above = np.array([position[0], position[1], p[2]])
+        target = np.array([position[0], position[1], grasp_z])
+        print(f"Pre-grasp: over {above.round(3)}, then straight down to {target.round(3)} (tilt now {np.degrees(tilt(R)):.0f} deg)")
+        return (self.move_straight(above, orientation, orientation_cost=self.GRASP_ORIENTATION_COST)
+                and self.move_straight(target, orientation, orientation_cost=self.GRASP_ORIENTATION_COST))
+
 
     def lift_up(self, position: np.ndarray, orientation: np.ndarray) -> bool:
         """Phase 3: brings the gripper, with the object, to `position` with `orientation` (e.g. straight above the
@@ -98,22 +125,68 @@ class ArmController():
         The two fingers are symmetric, so `orientation` and the same one turned by 180 deg about the approach axis
         give the same grasp; and the IK, started from the current angles, can land on a "flipped" wrist (joints 4
         and 5 turned by ~100 deg, near the base). So four solutions are computed, both orientations started from the
-        current angles and from HOME, and among those that reach the target the one that moves the wrist (joints 4-6)
-        least is used: the gripper does not spin needlessly."""
+        current angles and from HOME. Among those that reach the target, the ones closest to the requested orientation
+        (within ORIENTATION_MARGIN of the best) are kept, and of these the one that moves the wrist (joints 4-6)
+        least is used: the gripper keeps the orientation where it can, and does not spin needlessly."""
         position = np.asarray(position, float)
-        orientation = np.asarray(orientation, float)
-        flipped = orientation @ np.diag([-1.0, -1.0, 1.0])         # 180 deg about the gripper's own z axis
-        q0 = self.q
-        candidates = [self.kinematics.solve(self.sim.data.qpos, position, rotation=R, q_start=start,
-                                            orientation_cost=orientation_cost)
-                      for R in (orientation, flipped) for start in (q0, HOME)]
-        reachable = [c for c in candidates if c[1] <= max_error] or candidates
-        q, pos_err, _ = min(reachable, key=lambda c: np.abs(c[0][3:] - q0[3:]).max())
+        q, pos_err, _, _ = self._best_solution(position, np.asarray(orientation, float), orientation_cost, max_error)
         if pos_err > max_error:
             print(f"move_to {position.round(3)}: out of reach (IK error {1000 * pos_err:.1f} mm), not moving")
             return False
         self._pause(f"move the gripper to {position.round(3)}")
         move_joints(self.sim, q, duration=duration)
+        return True
+
+    def _best_solution(self, position: np.ndarray, orientation: np.ndarray, orientation_cost: float | None,
+                       max_error: float) -> tuple[np.ndarray, float, float, np.ndarray]:
+        """The IK solution move_to uses (see its docstring): both finger orientations, from the current angles and
+        from HOME; the reachable ones closest to the orientation, then the least wrist motion.
+        Returns (q, position error, rotation error, the orientation it reaches: `orientation` or its flip)."""
+        flipped = orientation @ np.diag([-1.0, -1.0, 1.0])         # 180 deg about the gripper's own z axis
+        q0 = self.q
+        candidates = [(*self.kinematics.solve(self.sim.data.qpos, position, rotation=R, q_start=start,
+                                              orientation_cost=orientation_cost), R)
+                      for R in (orientation, flipped) for start in (q0, HOME)]
+        reachable = [c for c in candidates if c[1] <= max_error] or candidates
+        best_rot = min(c[2] for c in reachable)
+        oriented = [c for c in reachable if c[2] <= best_rot + self.ORIENTATION_MARGIN]
+        return min(oriented, key=lambda c: np.abs(c[0][3:] - q0[3:]).max())
+
+    def move_straight(self, position: np.ndarray, orientation: np.ndarray, orientation_cost: float | None = None,
+                      max_error: float = 0.005) -> bool:
+        """Moves the TCP along the straight segment from where it is to `position`, ending with `orientation`.
+        The end pose is solved first, as move_to does (the best orientation and wrist configuration). The segment is
+        cut every PATH_STEP m and solved backwards, from the end towards the start, each point's IK starting from the
+        solution of the point after it: the whole motion keeps the end's configuration, so near the end (e.g. at the
+        object) the gripper has the requested orientation, and any change of orientation happens near the start.
+        Every point asks for `orientation` with orientation_cost; where that leaves the TCP more than max_error off
+        the line, it is solved again with the default (low) cost, i.e. the gripper may tilt there. The arm then goes
+        through all the points in one smooth motion at about STRAIGHT_SPEED. Nothing moves, and it returns False,
+        if a point is out of reach."""
+        position = np.asarray(position, float)
+        start, _ = self.tcp()
+        length = float(np.linalg.norm(position - start))
+        q_end, err, _, R = self._best_solution(position, np.asarray(orientation, float), orientation_cost, max_error)
+        if err > max_error and orientation_cost is not None:       # the orientation is out of reach here: let it tilt
+            q_end, err, _, R = self._best_solution(position, np.asarray(orientation, float), None, max_error)
+        if err > max_error:
+            print(f"move_straight to {position.round(3)}: out of reach (IK error {1000 * err:.1f} mm)")
+            return False
+        qpos, backwards = self.sim.data.qpos.copy(), [q_end]
+        n = max(1, int(np.ceil(length / self.PATH_STEP)))
+        for k in range(n - 1, 0, -1):
+            p = start + (position - start) * k / n
+            q, err, _ = self.kinematics.solve(qpos, p, rotation=R, q_start=backwards[-1],
+                                              orientation_cost=orientation_cost)
+            if err > max_error and orientation_cost is not None:
+                q, err, _ = self.kinematics.solve(qpos, p, rotation=R, q_start=backwards[-1])
+            if err > max_error:
+                print(f"move_straight to {position.round(3)}: {p.round(3)} out of reach (IK error {1000 * err:.1f} mm)")
+                return False
+            backwards.append(q)
+        waypoints = [self.q] + backwards[::-1]
+        self._pause(f"move the gripper in a straight line to {position.round(3)}")
+        move_through(self.sim, waypoints, duration=max(self.MIN_STRAIGHT_DURATION, length / self.STRAIGHT_SPEED))
         return True
 
     def reach(self, position: np.ndarray, orientation: np.ndarray, **kwargs) -> bool:
