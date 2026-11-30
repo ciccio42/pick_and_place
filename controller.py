@@ -8,15 +8,18 @@ from utils.perception import HeadPerception, WristPerception
 from utils.arm_controller import ArmController
 from utils.kinematics import Kinematics
 from utils.kinematics_utils import down_rotation
-from env.sim import MIN_RANGE, MAX_RANGE, BASELINE
+from env.sim import MIN_RANGE
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
 
 
 class Controller():
-    MIN_GRASP_ABOVE_BIN = 0.015     # m, lowest grasp height above the bin's centre height (about the table)
-    RELEASE_ABOVE_BIN = 0.06        # m, held object's bottom above the bin's centre height when released
+    BIN_FLOOR = 0.005               # m, the bin's floor above the table (env/world.py: WALL)
+    RELEASE_DROP = 0.015            # m, held object's bottom above the bin's floor when released (a small drop)
+    RELEASE_MARGIN = 0.05           # m, release points at least this far inside the bin's edge (object radius + wall)
+    MAX_OBJECT_HEIGHT = 0.17        # m, the tallest objects (bottles) of the example scenes
+    LIFT_CLEARANCE = 0.02           # m, lifted object's bottom above the tallest objects
     DEBUG_DIR: str | None = None    # debug: where to save the camera images when no debug_dir is passed (main.py)
     
 
@@ -28,6 +31,7 @@ class Controller():
         self.step_count = 0
         self.debug_dir = debug_dir
         self.done = False
+        self.placed_xy: list[np.ndarray] = []      # where the objects have been released, to keep them apart
 
         # perception: the head camera for the objects and the bin, the wrist camera for the grasp point
         self.head_perception = HeadPerception(sim, debug_dir=debug_dir)
@@ -57,22 +61,36 @@ class Controller():
                                       key=lambda o: np.hypot(*(o["xyz"][:2] - self.bin["xyz"][:2])))
         self.step_count += 1
 
-        if self.bin is None or self.bin["xyz"] is None or not self.objects:
+        if self.done or self.bin is None or self.bin["xyz"] is None or not self.objects:
             self.done = True
             return False
         self.pick_and_place(self.objects.pop(0))
-        return True
+        return not self.done            # False also when pick_and_place ended the scene (a missed grasp)
+
+    def _release_point(self) -> np.ndarray:
+        """Where to release the next object: a 3 x 3 grid of points inside the bin's footprint (the rectangle the bin
+        covers seen from above, RELEASE_MARGIN inside its edges), and of these the one farthest from the objects
+        already released (the centre when the bin is empty). Objects released apart do not land on each other, and
+        the fingers going down do not touch them. If the bin is only partly visible, the footprint is the visible
+        part, and the points stay in it, i.e. inside the bin."""
+        fp = self.bin.get("footprint")
+        if fp is None:
+            return self.bin["xyz"][:2]
+        c, s = np.cos(fp["yaw"]), np.sin(fp["yaw"])
+        half = [max(0.0, fp["size"][0] / 2 - self.RELEASE_MARGIN), max(0.0, fp["size"][1] / 2 - self.RELEASE_MARGIN)]
+        slots = [fp["centre"] + i * half[0] * np.array([c, s]) + j * half[1] * np.array([-s, c])
+                 for i in (0, -1, 1) for j in (0, -1, 1)]
+        if not self.placed_xy:
+            return slots[0]
+        return max(slots, key=lambda p: min(np.hypot(*(p - q)) for q in self.placed_xy))
 
     def pick_and_place(self, obj: dict) -> bool:
         """The four phases for one object, blocking. Returns True if the object was released over the bin."""
         x, y, z = obj["xyz"]
-        bx, by, bz = self.bin["xyz"]
-        grasp_z = max(z, bz + self.MIN_GRASP_ABOVE_BIN)     # not below the table (the bin's floor is about there)
-        release_z = bz + self.RELEASE_ABOVE_BIN + (grasp_z - bz)
+        bz = self.bin["xyz"][2]                 # the bin's height: the table's, if it cannot be measured near the object
         arm = self.controller
-        # gripper pointing down, its x axis along the line base -> object (fingers closing across it); same for the bin
+        # gripper pointing down, its x axis along the line base -> object (fingers closing across it)
         grasp_R = down_rotation(np.arctan2(y, x))
-        bin_R = down_rotation(np.arctan2(by, bx))
 
         # Phase 1 - Move towards the target object
         if not arm.move_towards([x, y, z+MIN_RANGE], grasp_R):
@@ -88,12 +106,36 @@ class Controller():
         if not arm.pre_grasp(result["position"], grasp_R, table_z=table_z):
             return False
         
-        # arm.close_gripper()
-        # held = arm.holding()
-        # Phase 3 - Lift up (also when the grasp missed: the gripper must leave the object's surroundings)
-        # arm.lift_up([x, y, arm.TRAVEL_Z], grasp_R)
-        # if not held:
-        #     print("   nothing in the gripper")
-        #     return False
-        # # Phase 4 - Place
-        # return arm.place([bx, by, release_z], bin_R)
+        # Phase 2.2 - Grasp the object
+        if not arm.grasp_object():
+            # missed: first leave the object's surroundings, straight up, then end this scene (run returns, and
+            # main.py goes on with the next scene)
+            tcp, _ = arm.tcp()
+            arm.lift_up([tcp[0], tcp[1], arm.TRAVEL_Z], grasp_R)
+            print("   grasp missed: ending the scene")
+            self.done = True
+            return False
+        
+        # Phase 3 - Lift up, straight up: the object hangs (grasp height - table) below the TCP, and its bottom must
+        # clear the tallest objects (where the arm cannot reach that high, lift_up goes as high as it can)
+        tcp, _ = arm.tcp()
+        hanging = tcp[2] - table_z
+        lift_z = table_z + self.MAX_OBJECT_HEIGHT + self.LIFT_CLEARANCE + hanging
+        if not arm.lift_up([tcp[0], tcp[1], lift_z], grasp_R):
+            # out of reach, or the object slipped out: as for a missed grasp, end the scene
+            print("   lift failed (out of reach or object dropped): ending the scene")
+            self.done = True
+            return False
+        print(f"   lifted to z {arm.tcp()[0][2]:.3f} m (object's bottom at about {arm.tcp()[0][2] - hanging:.3f} m)")
+        
+        # Phase 4 - Place: over a free point of the bin, the object's bottom just above the bin's floor
+        release_xy = self._release_point()
+        release_z = table_z + self.BIN_FLOOR + self.RELEASE_DROP + hanging
+        if not arm.place([release_xy[0], release_xy[1], release_z], grasp_R):
+            print("   place failed (bin out of reach): ending the scene")
+            self.done = True
+            return False
+        self.placed_xy.append(release_xy)
+        return True
+        
+    

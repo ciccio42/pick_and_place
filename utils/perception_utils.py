@@ -131,6 +131,23 @@ def hue_distance(a: float, b: float) -> float:
 
 
 
+def min_area_rectangle(xy: np.ndarray, percentile: float = 1.0) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """Minimum-area rectangle around 2D points, searched every degree over 90 degrees; the extents along each
+    direction go from the `percentile`-th to the (100 - percentile)-th percentile, so a few noisy points do not
+    stretch it. Returns (centre, yaw of its first side, (length along yaw, length across))."""
+    best = None
+    for a in np.radians(np.arange(0, 90, 1.0)):
+        c, s = np.cos(a), np.sin(a)
+        u, v = xy @ [c, s], xy @ [-s, c]
+        lo_u, hi_u = np.percentile(u, [percentile, 100 - percentile])
+        lo_v, hi_v = np.percentile(v, [percentile, 100 - percentile])
+        if best is None or (hi_u - lo_u) * (hi_v - lo_v) < best[0]:
+            cu, cv = (lo_u + hi_u) / 2, (lo_v + hi_v) / 2
+            best = ((hi_u - lo_u) * (hi_v - lo_v), np.array([cu * c - cv * s, cu * s + cv * c]), float(a),
+                    (float(hi_u - lo_u), float(hi_v - lo_v)))
+    return best[1], best[2], best[3]
+
+
 def circle_fit(xy: np.ndarray) -> tuple[np.ndarray, float, float]:
     """Least-squares circle through 2D points (algebraic fit): (centre, radius, residual), the residual being the
     standard deviation of the points' distances from the circle. Partial arcs give the full circle's centre."""

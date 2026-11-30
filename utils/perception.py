@@ -14,7 +14,8 @@ from scipy import ndimage
 import cv2
 
 from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, circle_fit, deproject,
-                                    draw_blobs, find_blobs, hsv_mask, hue_distance, save_debug_images)
+                                    draw_blobs, find_blobs, hsv_mask, hue_distance, min_area_rectangle,
+                                    save_debug_images)
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -82,7 +83,8 @@ class HeadPerception(Perception):
     def localize_objects(self) -> dict:
         """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
         objects. Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's
-        fields ("xyz": a point of its visible surface, base frame)."""
+        fields ("xyz": a point of its visible surface, base frame). The bin also has "footprint": the rectangle it
+        covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across)} in m, or None."""
         color, depth, pose = self.capture()
         blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
         bin_blob, objects = None, []
@@ -91,6 +93,16 @@ class HeadPerception(Perception):
             bin_blob = self._locate(bin_blob, depth, pose)
         # objects of the same colour that overlap in the image: separate them in 3D
         objects = [self._locate(p, depth, pose) for o in objects for p in self._split_by_depth(o, depth, pose)]
+        if bin_blob is not None and bin_blob["valid_px"] >= MIN_AREA:
+            # the bin seen from above: minimum-area rectangle of its 3D points (rim and floor). Its centre is within
+            # a few mm of the bin's, while the blob's centre pixel is not (perspective, parts hidden by the arm).
+            # If the bin is partly out of the colour image, the rectangle covers only the visible part, which is
+            # still inside the bin.
+            pts, _ = self._points(bin_blob, depth, pose)
+            centre, yaw, size = min_area_rectangle(pts[:, :2])
+            bin_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size}
+        elif bin_blob is not None:
+            bin_blob["footprint"] = None
         result = {"bin": bin_blob, "objects": objects}
         if self.debug_dir is not None:
             save_debug_images(self.debug_dir, f"{self.CAMERA}_blobs", draw_blobs(color, result))

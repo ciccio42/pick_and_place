@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -36,6 +38,7 @@ class ArmController():
     FINGER_CONTACT_ABOVE_TCP = 0.045    # m, upper end of the pads above the TCP (the body ends ~0.06 above it)
     FINGERTIP_BELOW_TCP = 0.015         # m, fingertips below the TCP: the lowest TCP height above the table
     EMPTY_GRASP = 0.004             # m, finger opening below which nothing is held
+    LIFT_STEP = 0.02                # m, lift_up: lower the target by this much while it is out of reach
     STEP_BY_STEP = False            # debug: wait for Enter before every motion of the arm and of the gripper
 
     def _pause(self, what: str) -> None:
@@ -96,22 +99,67 @@ class ArmController():
         return (self.move_straight(above, orientation, orientation_cost=self.GRASP_ORIENTATION_COST)
                 and self.move_straight(target, orientation, orientation_cost=self.GRASP_ORIENTATION_COST))
 
+    def grasp_object(self, wait: float = 0.6) -> bool:
+        """Phase 2, end: closes the fingers on the object, after pre_grasp, and lets them settle for `wait` s.
+        Returns True if the object has been picked, i.e. the fingers stopped on something: their opening is still
+        above EMPTY_GRASP (closing on nothing brings them to 0). It does not lift the object: whether it stays in the
+        gripper shows only while lifting (lift_up, then holding())."""
+        self._pause("close the gripper")
+        set_gripper(self.sim, GRIPPER_CLOSED, wait)
 
-    def lift_up(self, position: np.ndarray, orientation: np.ndarray) -> bool:
+        # check whether the object has been picked
+        picked = self.holding()
+        print(f"Grasp: fingers {1000 * self.gripper_opening():.1f} mm apart -> "
+              f"{'object picked' if picked else 'nothing between the fingers'}")
+        return picked
+
+
+    def lift_up(self, position: np.ndarray, orientation: np.ndarray, min_z: float | None = None) -> bool:
         """Phase 3: brings the gripper, with the object, to `position` with `orientation` (e.g. straight above the
-        grasp pose). Returns False if that pose is out of reach."""
-        return self.reach(position, orientation)
+        grasp pose) along a straight line (move_straight), so that the object is not dragged sideways into its
+        neighbours as a joint-space motion could. If `position` is out of reach, lower heights are tried, LIFT_STEP
+        at a time, down to min_z (default: TRAVEL_Z, or `position`'s height if lower).
+        Returns False if no height is reachable, or if the object is no longer between the fingers at the top."""
+        position = np.asarray(position, float)
+        min_z = min(self.TRAVEL_Z if min_z is None else min_z, position[2])
+        p, R = self.tcp()
+        print(f"Lift up: straight to {position.round(3)} from {p.round(3)} (tilt {np.degrees(tilt(R)):.0f} deg)")
+        for z in np.arange(position[2], min_z - 1e-9, -self.LIFT_STEP).tolist() + [min_z]:
+            with contextlib.redirect_stdout(io.StringIO()):            # the out-of-reach attempts are expected
+                reached = self.move_straight(np.array([position[0], position[1], z]), orientation)
+            if reached:
+                return self.holding()
+        print(f"   lift up: out of reach down to z {min_z:.3f}")
+        return False
 
-    def place(self, position: np.ndarray, orientation: np.ndarray, travel_z: float | None = None) -> bool:
-        """Phase 4: to travel_z above `position` (default TRAVEL_Z), down to `position` (the release pose), opens the
-        gripper, back up; `orientation` throughout. Returns False if the pose above is out of reach (the object is
-        then still in the gripper)."""
-        above = np.array([position[0], position[1], self.TRAVEL_Z if travel_z is None else travel_z])
-        if not self.reach(above, orientation):
+    def place(self, position: np.ndarray, orientation: np.ndarray, min_z: float | None = None) -> bool:
+        """Phase 4: puts the held object down at `position`, the release pose of the TCP (e.g. above the bin's floor),
+        avoiding the objects on the way and in the bin:
+            1. carry: a straight horizontal line, at the current (lifted) height, to the vertical over `position`;
+               the object's bottom stays above the other objects, while a joint-space motion could dip on the way.
+               If a point of that line is out of reach, lower heights are tried (LIFT_STEP at a time, down to min_z,
+               default TRAVEL_Z), and as a last resort a joint-space motion at TRAVEL_Z;
+            2. straight down to `position`; 3. open the gripper; 4. straight up again to the carrying height, so that
+               the fingers leave the bin without touching what is in it.
+        `orientation` is kept throughout. Returns False if the bin could not be reached (the object is then still
+        in the gripper)."""
+        position = np.asarray(position, float)
+        start, _ = self.tcp()
+        min_z = min(self.TRAVEL_Z if min_z is None else min_z, start[2])
+        print(f"Place: carry at z {start[2]:.3f} to over {position[:2].round(3)}, then down to z {position[2]:.3f}")
+        carried = False
+        for z in np.arange(start[2], min_z - 1e-9, -self.LIFT_STEP).tolist() + [min_z]:
+            with contextlib.redirect_stdout(io.StringIO()):            # the out-of-reach attempts are expected
+                carried = self.move_straight(np.array([position[0], position[1], z]), orientation)
+            if carried:
+                break
+        if not carried and not self.reach([position[0], position[1], self.TRAVEL_Z], orientation):
             return False
-        self.reach(position, orientation)
+        carry_z = self.tcp()[0][2]
+        if not self.move_straight(position, orientation):
+            print("   place: the release pose is out of reach, releasing from here")
         self.open_gripper()
-        self.reach(above, orientation)
+        self.move_straight(np.array([position[0], position[1], carry_z]), orientation)
         return True
 
     # ------------------------------------------------------------ building blocks
