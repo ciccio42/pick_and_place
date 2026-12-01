@@ -261,7 +261,6 @@ class BeltController(Controller):
     WAIT = 0.2                      # s, simulated time of a step that only waits
     MOVE_TIME = 1.0                 # s, a joint-space move over the object (ArmController.move_to's duration)
     DESCEND_TIME = 2.5              # s, from over the object down to the grasp pose (pre_grasp)
-    CLOSE_LEAD = 0.1                # s, the fingers start closing this long before the object reaches the line
     GRASP_WAIT = 0.3                # s, the fingers settle on the object before the lift (the belt drags it)
     MATCH_DIST = 0.04               # m, an observation belongs to a track if this close to where the track predicts it
     MAX_HUE_DIFF = 0.05             # and of the same colour
@@ -269,15 +268,27 @@ class BeltController(Controller):
     IDLE_TIMEOUT = 30.0             # s without any object on the belt: the scene is over
     BELT_RING = (0.04, 0.065, 0.02) # m, the belt's height is measured beside an object: from, to (along x), within (y)
     FINGERTIP_ABOVE_BELT = 0.005    # m, the fingertips stay this far above the belt
+    WAIT_ABOVE_TOP = 0.01           # m, the waiting fingertips are this far above the object's top
+    REFINE_ABOVE_TOP = 0.14         # m, TCP over the object's top for the grasp refinement (camera ~0.1 m higher:
+                                    # ~0.24 m from the top, beyond MIN_RANGE even if the head's top is 3-4 cm low)
+    REFINE_TRIES = 2                # wrist camera measurements tried before falling back on the head's estimate
+    HEAD_TOP_MARGIN = 0.03          # m, extra clearance over the head's top when the wrist did not measure it (the
+                                    # head sees a tall object's top from afar and at an angle: up to ~3 cm low)
+    HEAD_YAW_MIN_OBS = 3            # head measurements of the top's orientation needed for a preliminary one,
+    HEAD_YAW_CONSISTENCY = 0.9      # and how consistent (mean resultant length of the doubled angles, 1: all equal)
+    MIN_TOP_ABOVE_BELT = 0.01       # m, an object's top is at least this far above the belt,
+    TOP_TOLERANCE = 0.03            # and at most MAX_OBJECT_HEIGHT + this
     READY_CLEARANCE = 0.03          # m, the fingertips are this far above the tallest objects when over the belt
 
     def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
         super().__init__(sim, debug_dir)
         self.controller.STRAIGHT_SPEED = self.STRAIGHT_SPEED
+        self.controller.ALLOW_FLIP = False      # keep the wrist camera upstream (GRASP_R)
         self.bin: dict | None = None
         self.tracks: list[dict] = []        # {"hue", "obs": [(t, x, y, z_top)], "state": "on belt"|"picked"|"missed"}
         self.speed: float | None = None     # m/s, the belt's, towards -y
-        self.belt_heights: list[float] = []
+        self.belt_heights: list[float] = []         # m, the belt's height measured by the head camera
+        self.wrist_belt_heights: list[float] = []   # and by the wrist camera
         self.last_seen = 0.0                # s, the last time an object was seen on the belt
 
     # ------------------------------------------------------------ perception and tracking
@@ -286,21 +297,32 @@ class BeltController(Controller):
         bin), the belt's height beside them; every observation goes to its track, or starts a new one."""
         hp = self.head_perception
         t = self.sim.time
-        result = hp.localize_objects()
-        b = result["bin"]
-        if b is not None and b.get("footprint") is not None and (self.bin is None or self.bin.get("footprint") is None):
-            self.bin = b
+        # the bin does not move: it is localized until it is found whole (with its footprint), then never again,
+        # and the detections in it (its walls, the objects already placed) are discarded below (_in_bin)
+        known = self.bin is not None and self.bin.get("footprint") is not None
+        result = hp.localize_objects(find_bin=not known)
+        if not known and result["bin"] is not None:
+            self.bin = result["bin"]
+        detected = []                   # the objects on the belt in this image (debug images)
         for o in result["objects"]:
             if o.get("source") == "depth" or o.get("xy_top") is None:
                 continue        # depth-only groups on the belt are the belt itself, raised over the table
             x, y = o["xy_top"]
             if not self.VIEW_Y[0] <= y <= self.VIEW_Y[1] or self._in_bin(o["xy_top"]):
                 continue
+            belt_z = self._belt_z()
+            if belt_z is not None and not (belt_z + self.MIN_TOP_ABOVE_BELT < o["z_top"]
+                                           < belt_z + self.MAX_OBJECT_HEIGHT + self.TOP_TOLERANCE):
+                continue        # not standing on the belt: e.g. an object in the bin seen past the arm, whose
+                                # depth pixels fall on the arm in front of it (top far too high, off the belt)
             belt = hp.surface_height(o["xy_top"], *self.BELT_RING[:2], side=self.BELT_RING[2])
-            if belt is not None:
-                self.belt_heights.append(belt)
-            self._add_observation(o.get("hue"), (t, x, y, o["z_top"]))
+            if belt is not None and belt < o["z_top"] - self.MIN_TOP_ABOVE_BELT:
+                self.belt_heights.append(belt)      # higher: the ring hit the arm over the belt, not the belt
+            self._add_observation(o.get("hue"), (t, x, y, o["z_top"]), o.get("yaw_top"))
             self.last_seen = t
+            detected.append(o)
+        if known and detected:
+            hp.save_debug(detected)     # only the images with an object on the belt
         self._update_speed()
 
     def _in_bin(self, xy: np.ndarray, margin: float = 0.03) -> bool:
@@ -312,9 +334,11 @@ class BeltController(Controller):
         local = np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1]])
         return bool(np.all(np.abs(local) < np.asarray(fp["size"]) / 2 + margin))
 
-    def _add_observation(self, hue: float | None, ob: tuple[float, float, float, float]) -> None:
+    def _add_observation(self, hue: float | None, ob: tuple[float, float, float, float],
+                         yaw: float | None = None) -> None:
         """Adds ob = (t, x, y, z_top) to the track that predicts it best (same colour, within MATCH_DIST; until the
-        speed is known, anywhere up to 15 cm downstream), or starts a new track."""
+        speed is known, anywhere up to 15 cm downstream), or starts a new track. yaw: the top's orientation measured
+        by the head camera (None: round, or not measured), kept for the preliminary orientation (_head_yaw)."""
         t, x, y, _ = ob
         best, best_d = None, np.inf
         for tr in self.tracks:
@@ -330,9 +354,10 @@ class BeltController(Controller):
                 if d < best_d:
                     best, best_d = tr, d
         if best is None:
-            self.tracks.append({"hue": hue, "obs": [ob], "state": "on belt"})
-        else:
-            best["obs"].append(ob)
+            best = {"hue": hue, "obs": [], "head_yaws": [], "state": "on belt"}
+            self.tracks.append(best)
+        best["obs"].append(ob)
+        best["head_yaws"].append(yaw)
 
     def _update_speed(self) -> None:
         """The belt's speed: the median of the tracks' own speeds (least-squares slope of y over t), from the tracks
@@ -352,8 +377,13 @@ class BeltController(Controller):
             self.speed = float(np.median(speeds))
 
     def _position(self, tr: dict, t: float) -> tuple[float, float]:
-        """Where the track's object is at time t: (x, y). x is the median of the observations; y moves at the
-        belt's speed from the average of the observations brought to time t (or the last observation's y)."""
+        """Where the track's object is at time t: (x, y). After the grasp refinement, from the wrist camera's
+        measurement ("refined": (t, x, y, z_top)), moved at the belt's speed. Otherwise from the head camera's: x is
+        the median of the observations; y moves at the belt's speed from the average of the observations brought to
+        time t (or the last observation's y)."""
+        if tr.get("refined") is not None and self.speed is not None:
+            t0, x0, y0, _ = tr["refined"]
+            return x0, y0 - self.speed * (t - t0)
         o = np.array(tr["obs"])
         x = float(np.median(o[:, 1]))
         if self.speed is None:
@@ -361,8 +391,11 @@ class BeltController(Controller):
         return x, float(np.mean(o[:, 2] - self.speed * (t - o[:, 0])))
 
     def _belt_z(self) -> float | None:
-        """The belt's height: an upper percentile of the measurements (the lower ones see past an object's edge)."""
-        return float(np.percentile(self.belt_heights, 75)) if self.belt_heights else None
+        """The belt's height: the median of the wrist camera's measurements (grasp refinement, around the object,
+        from above), or, before the first one, of the head camera's (beside the objects, from afar)."""
+        if self.wrist_belt_heights:
+            return float(np.median(self.wrist_belt_heights))
+        return float(np.median(self.belt_heights)) if self.belt_heights else None
 
     def _crossing_time(self, tr: dict, line: float) -> float:
         """When the track's object reaches y = line."""
@@ -370,7 +403,9 @@ class BeltController(Controller):
         return now + (self._position(tr, now)[1] - line) / self.speed
 
     # ------------------------------------------------------------ control
-    # the gripper's x axis along the belt (y): the fingers close across it, along x, on the two sides of the path
+    # the gripper's x axis towards +y, upstream: the fingers close across the belt (along x), on the two sides of
+    # the objects' path, and the wrist camera (mounted on link6's +x side) is on the side the objects come from.
+    # ArmController.ALLOW_FLIP is False (see __init__), so the IK does not turn it by 180 deg
     GRASP_R = down_rotation(np.pi / 2)
 
     def step(self) -> bool:
@@ -426,41 +461,137 @@ class BeltController(Controller):
         y = self._position(tr, self.sim.time)[1] - (self.speed or 0.0) * lead
         return float(np.clip(y, *self.PICK_Y))
 
+    def _top_z(self, tr: dict) -> float:
+        """Height of the object's top: the wrist camera's after the refinement, otherwise the head's (median)."""
+        if tr.get("refined") is not None:
+            return tr["refined"][3]
+        return float(np.median(np.array(tr["obs"])[:, 3]))
+
+    def _refine_z(self, tr: dict) -> float:
+        """TCP height for the grasp refinement: REFINE_ABOVE_TOP over the object's top. The wrist camera is ~0.1 m
+        above the TCP, so it is still beyond the depth camera's minimum range (MIN_RANGE) from the top; any higher,
+        the gripper tilts more (over the belt ~1.5 deg per cm above ~0.10 m: joint5's limit), the wrist camera with
+        it, and the object ends up at the image's border."""
+        return self._top_z(tr) + self.REFINE_ABOVE_TOP
+
     def _approach(self, tr: dict) -> None:
-        """Moves the open gripper over where the object will be after the move, at the hover height."""
+        """Moves the open gripper over where the object will be after the move, at the grasp refinement height."""
         x, _ = self._position(tr, self.sim.time)
         y = self._intercept_y(tr, self.MOVE_TIME)
         print(f"Approach: towards the object at x {x:.3f}, over y {y:.2f} (t {self.sim.time:.1f} s)")
-        self.controller.move_towards(np.array([x, y, self._hover_z()]), self.GRASP_R)
+        self.controller.move_towards(np.array([x, y, self._refine_z(tr)]), self._grasp_rotation(tr))
+
+    def _refine(self, tr: dict) -> None:
+        """Grasp refinement: the gripper over the object, at _refine_z, the wrist camera localizes it
+        (WristPerception.localize_grasp_point, as in the static levels): the centre of its top, its top's height
+        and the belt's height around it. The object moves: the wrist camera is looked for it where the track
+        predicts it now, and its measurement, with the time it was taken, replaces the head's (_position)."""
+        arm = self.controller
+        for attempt in range(self.REFINE_TRIES):
+            # over where the object is (it has moved since the last try): the gripper follows it
+            x, y = self._position(tr, self.sim.time)
+            tcp, _ = arm.tcp()
+            if np.hypot(tcp[0] - x, tcp[1] - y) > 0.03 or abs(tcp[2] - self._refine_z(tr)) > 0.03:
+                arm.move_towards(np.array([x, self._intercept_y(tr, self.MOVE_TIME), self._refine_z(tr)]),
+                                 self._grasp_rotation(tr))
+            t = self.sim.time
+            x, y = self._position(tr, t)
+            result = self.wrist_perception.localize_grasp_point(
+                {"hue": tr["hue"], "xyz": np.array([x, y, self._top_z(tr)])}, whole=True)
+            if result is not None:
+                break
+            print(f"   grasp refinement, try {attempt + 1}: not measured by the wrist camera")
+        else:
+            print("   grasp refinement failed: the head's estimate is used, with HEAD_TOP_MARGIN more clearance")
+            return
+        p = result["position"]
+        print(f"   grasp refinement: x {x:.3f} -> {p[0]:.3f}, y {y:.3f} -> {p[1]:.3f}, top z {self._top_z(tr):.3f} -> "
+              f"{p[2]:.3f}" + ("" if result["table_z"] is None else f", belt z {result['table_z']:.3f}"))
+        tr["refined"] = (t, float(p[0]), float(p[1]), float(p[2]))
+        tr["yaw"] = result["yaw"]           # the top's longer side (a block); None for a round top
+        head, wrist = self._head_yaw(tr), result["yaw"]
+        if head is not None or wrist is not None:
+            fmt = lambda a: "round" if a is None else f"{np.degrees(a) % 180:.0f} deg"
+            print(f"   top's orientation: head {fmt(head)}, wrist {fmt(wrist)}")
+        if result["table_z"] is not None:
+            tr["belt_z"] = float(result["table_z"])
+            self.wrist_belt_heights.append(float(result["table_z"]))
+
+    @staticmethod
+    def _head_yaw(tr: dict) -> float | None:
+        """Preliminary orientation of the object's top from the head camera: the mean of its measurements, modulo
+        180 deg (doubled angles), if most observations found a rectangular top, at least HEAD_YAW_MIN_OBS of them,
+        and they agree (mean resultant length of the doubled angles at least HEAD_YAW_CONSISTENCY); otherwise None,
+        i.e. round: a round top seen from afar and at an angle (a bottle's cap) can look rectangular, but its
+        orientation then changes from one image to the next."""
+        yaws = np.array([a for a in tr["head_yaws"] if a is not None])
+        if len(yaws) < BeltController.HEAD_YAW_MIN_OBS or len(yaws) <= len(tr["head_yaws"]) / 2:
+            return None
+        c, s = np.mean(np.cos(2 * yaws)), np.mean(np.sin(2 * yaws))
+        if np.hypot(c, s) < BeltController.HEAD_YAW_CONSISTENCY:
+            return None
+        return float(np.arctan2(s, c) / 2)
+
+    def _grasp_rotation(self, tr: dict) -> np.ndarray:
+        """The gripper's orientation for the object, as in the static levels: for a rectangular top (a block) the
+        fingers parallel to its longer side, closing across the shorter one; otherwise GRASP_R (fingers closing
+        across the belt). The top's orientation is the wrist camera's after the grasp refinement ("yaw", None for a
+        round top), before it the head camera's preliminary one (_head_yaw), so that the gripper turns already
+        while it approaches. Of yaw and yaw + 180 deg (the same grasp) the one with the gripper's x axis towards
+        +y, so that the wrist camera stays upstream (ALLOW_FLIP is False)."""
+        yaw = tr["yaw"] if "yaw" in tr else self._head_yaw(tr)
+        if yaw is None:
+            return self.GRASP_R
+        if np.sin(yaw) < 0:
+            yaw += np.pi
+        return down_rotation(yaw)
 
     def _intercept(self, tr: dict) -> None:
-        """Picks the track's object ahead of it on the belt and places it into the bin."""
-        arm, R = self.controller, self.GRASP_R
+        """Grasp refinement over the object (_refine), then picks it on the belt and places it into the bin.
+        The gripper waits over the object's path, on the line the object reaches after the gripper gets there,
+        its fingertips WAIT_ABOVE_TOP over the object's top (the object passes under them, whatever the gripper's
+        orientation), and goes straight down onto the object timed to get to the grasp height when the object is
+        under it; then the fingers close."""
+        arm = self.controller
+        # Phase 1 - Grasp refinement: from above the object, the wrist camera localizes it (and a block's sides)
+        self._refine(tr)
+        R = self._grasp_rotation(tr)
+        # Phase 2 - Move towards the object: over its path, ahead of it, the fingertips just over its top
         now = self.sim.time
         x, _ = self._position(tr, now)
-        tcp, _ = arm.tcp()
-        # over the belt already (after _approach): only the descent; otherwise the move over the object first
-        over_belt = abs(tcp[0] - x) < 0.05 and abs(tcp[2] - self._hover_z()) < 0.03
-        lead = self.DESCEND_TIME + (0.0 if over_belt else self.MOVE_TIME)
-        line = self._intercept_y(tr, lead)
-        z_top = float(np.median(np.array(tr["obs"])[:, 3]))
-        belt_z = self._belt_z()
+        line = self._intercept_y(tr, self.DESCEND_TIME)
+        z_top = self._top_z(tr)
+        belt_z = tr.get("belt_z", self._belt_z())
+        # without the wrist's measurement the top may be higher than the head's: the gripper's body (BODY_ABOVE_TCP)
+        # and the waiting fingertips keep HEAD_TOP_MARGIN more from it
+        margin = 0.0 if tr.get("refined") is not None else self.HEAD_TOP_MARGIN
+        grasp_z = max(z_top + margin - arm.FINGER_CONTACT_ABOVE_TCP,
+                      belt_z + self.FINGERTIP_ABOVE_BELT + arm.FINGERTIP_BELOW_TCP)
+        wait_z = max(z_top + self.WAIT_ABOVE_TOP + margin + arm.FINGERTIP_BELOW_TCP, grasp_z)
         print(f"Intercept: object at x {x:.3f}, top z {z_top:.3f}, on line y {line:.2f} at t "
-              f"{self._crossing_time(tr, line):.1f} s (now {now:.1f} s, belt {1000 * self.speed:.0f} mm/s)")
-        arm.open_gripper()
-        if not ((over_belt or arm.reach(np.array([x, line, self._hover_z()]), R))
-                and arm.pre_grasp(np.array([x, line, z_top]), R, table_z=belt_z + self.FINGERTIP_ABOVE_BELT)):
+              f"{self._crossing_time(tr, line):.1f} s (now {now:.1f} s, belt {1000 * self.speed:.0f} mm/s), "
+              f"gripper yaw {np.degrees(np.arctan2(R[1, 0], R[0, 0])):.0f} deg")
+        tcp, _ = arm.tcp()
+        cost = arm.GRASP_ORIENTATION_COST
+        if not (arm.move_straight(np.array([x, line, tcp[2]]), R, orientation_cost=cost)
+                and arm.move_straight(np.array([x, line, wait_z]), R, orientation_cost=cost)):
             print("   grasp pose out of reach")
             tr["state"] = "missed"
             return
-        # wait for the object on the line, still perceiving: the crossing time is refined
+        # Phase 3 - Grasp: wait for the object, still perceiving (the speed is refined); go down onto it so as to
+        # reach the grasp height when it is on the line; close
+        drop = max(arm.MIN_STRAIGHT_DURATION, (wait_z - grasp_z) / arm.STRAIGHT_SPEED)
+        late = self.sim.time - (self._crossing_time(tr, line) - drop)
+        if late > 0:
+            print(f"   the gripper got over the line {late:.2f} s late")
         while True:
-            t_close = self._crossing_time(tr, line) - self.CLOSE_LEAD
-            if self.sim.time >= t_close:
+            t_drop = self._crossing_time(tr, line) - drop
+            if self.sim.time >= t_drop:
                 break
-            self.sim.step(max(1, int(round(min(self.WAIT, t_close - self.sim.time) / self.sim.model.opt.timestep))))
-            if t_close - self.sim.time > self.WAIT:
+            self.sim.step(max(1, int(round(min(self.WAIT, t_drop - self.sim.time) / self.sim.model.opt.timestep))))
+            if t_drop - self.sim.time > self.WAIT:
                 self._perceive()
+        arm.move_straight(np.array([x, line, grasp_z]), R, orientation_cost=cost)
         if not arm.grasp_object(wait=self.GRASP_WAIT):
             print("   grasp missed")
             tr["state"] = "missed"
@@ -468,6 +599,7 @@ class BeltController(Controller):
             arm.lift_up([tcp[0], tcp[1], self._hover_z()], R)
             return
         tr["state"] = "picked"
+        # Phase 4 - Lift up and place
         # nothing stands between the belt and the bin: the bottom clears the belt and the bin's rim
         fp = self.bin.get("footprint")
         hanging = self._lift(belt_z, R, clear_z=max(belt_z, -np.inf if fp is None else fp["top"]))

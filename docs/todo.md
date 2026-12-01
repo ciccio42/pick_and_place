@@ -23,7 +23,8 @@
     - [X] Implement placing in free-spot
 
 
-# Overall
+# Overall - After a stable version of each controllers with minimum errors
+- 1. Improve placing
+    - [] During place, divide the box in a grid for placing the object
 - [] Change perception from hsv to depth
-- [] Restructure with python package
-- [] During place, divide the box
+- [] Restructure with python packages

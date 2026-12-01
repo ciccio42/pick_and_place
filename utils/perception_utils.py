@@ -131,6 +131,27 @@ def hue_distance(a: float, b: float) -> float:
 
 
 
+def top_orientation(xy: np.ndarray, round_ratio: float) -> tuple[float | None, tuple[float, float]]:
+    """Orientation of a top surface seen from above (points xy, base frame): its minimum-area bounding rectangle,
+    searched every degree over 90 degrees (extents between the 2nd and 98th percentile, robust to noise). The
+    smallest rectangle is aligned with a rectangular top's sides, also when they are almost equal (a square block),
+    where the principal axes would be ambiguous. Returns (direction of the longer side, or None when the top is
+    round, i.e. the rectangle's area changes by less than round_ratio with the angle; (longer side, shorter side))."""
+    best, areas = None, []
+    for a in np.radians(np.arange(0, 90, 1.0)):
+        c, s = np.cos(a), np.sin(a)
+        u, v = xy @ [c, s], xy @ [-s, c]
+        eu, ev = np.subtract(*np.percentile(u, [98, 2])), np.subtract(*np.percentile(v, [98, 2]))
+        areas.append(eu * ev)
+        if best is None or eu * ev < best[0]:
+            best = (eu * ev, a, eu, ev)
+    _, a, eu, ev = best
+    size = (float(max(eu, ev)), float(min(eu, ev)))
+    if max(areas) / min(areas) < round_ratio:
+        return None, size
+    return float(a if eu >= ev else a + np.pi / 2), size
+
+
 def min_area_rectangle(xy: np.ndarray, percentile: float = 1.0) -> tuple[np.ndarray, float, tuple[float, float]]:
     """Minimum-area rectangle around 2D points, searched every degree over 90 degrees; the extents along each
     direction go from the `percentile`-th to the (100 - percentile)-th percentile, so a few noisy points do not

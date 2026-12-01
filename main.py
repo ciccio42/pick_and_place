@@ -39,12 +39,13 @@ def main() -> None:
     ArmController.STEP_BY_STEP = args.step
 
     for level in args.levels[:1]:
-        for scene_level in load_scenes(level):
+        for scene_level in load_scenes(level)[3:4]:  
             print(f"Running scene_level {scene_level['id']} (level {level}) with render={args.render} and speed={args.speed}")
             sim = Sim(scene_level)
             # the controller that solution.run creates saves its camera images here (None: nothing saved)
-            Controller.DEBUG_DIR = None if args.save_images is None else os.path.join(args.save_images,
-                                                                                     scene_level["id"])
+            Controller.DEBUG_DIR = None if args.save_images is None else os.path.join(
+                args.save_images,
+                scene_level["id"])
             viewer = attach_viewer(sim, args.speed, cameras=args.cameras) if args.render == "online" else None
             try:
                 solution.run(sim)

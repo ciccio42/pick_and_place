@@ -15,7 +15,7 @@ import cv2
 
 from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, circle_fit, deproject,
                                     draw_blobs, find_blobs, hsv_mask, hue_distance, min_area_rectangle,
-                                    save_debug_images)
+                                    save_debug_images, top_orientation)
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -45,10 +45,21 @@ class Perception():
         self.raw_depth = self.sim.depth(self.CAMERA)        # its full field of view, wider than the colour image's
         depth = align_depth_to_color(self.raw_depth, self.K_depth, self.K_color, color.shape[:2])
         self.last_depth, self.last_pose = depth, camera_pose(self.sim, self.CAMERA)   # for later measurements
-        if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures}", color, depth)
+        self.last_color = color
         self.n_captures += 1
         return color, depth, camera_pose(self.sim, self.CAMERA)
+
+    def save_debug(self, objects: list[dict] | None = None, bin_blob: dict | None = None, suffix: str = "blobs") -> None:
+        """Debug: saves the last captured images (<camera>_<n>_color.png, _depth.png) and, if objects or bin_blob
+        are given, the colour image with them drawn on it (<camera>_<n>_<suffix>.png). Nothing without debug_dir.
+        Called only when something was detected: the images without detections are not saved."""
+        if self.debug_dir is None:
+            return
+        prefix = f"{self.CAMERA}_{self.n_captures - 1}"
+        save_debug_images(self.debug_dir, prefix, self.last_color, self.last_depth)
+        if objects or bin_blob is not None:
+            save_debug_images(self.debug_dir, f"{prefix}_{suffix}",
+                              draw_blobs(self.last_color, {"bin": bin_blob, "objects": objects or []}))
 
     def _locate(self, blob: dict, depth: np.ndarray, pose: Pose | None = None) -> dict:
         """Adds the blob's 3D position: the centroid pixel's ray, at the median depth of the blob's valid pixels.
@@ -89,18 +100,26 @@ class HeadPerception(Perception):
     DEPTH_BIN_WALL_DIST = 0.22   # m from the bin's centre, and
     DEPTH_BIN_RIM_TOL = 0.015    # m from its rim height: a group there is a piece of the bin's wall
     TOP_BAND = 0.01              # m, an object's top surface: its points within this of its highest one (_top)
+    YAW_BAND = 0.005             # m, the flat top used for its orientation (as WristPerception.TOP_TOL)
+    YAW_MIN_PX = 20              # points needed for it
+    ROUND_RATIO = 1.15           # as WristPerception's: a top whose bounding rectangles vary less is round
 
-    def localize_objects(self) -> dict:
+    def localize_objects(self, find_bin: bool = True) -> dict:
         """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
         objects. Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's
         fields ("xyz": a point of its visible surface, base frame). The bin also has "footprint": the rectangle it
         covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across), "top": rim height} in m,
         or None. Objects outside the colour image, seen only by the depth camera, are added at the end of the list
-        (see _depth_only_objects): they have "source": "depth" and "hue": None."""
+        (see _depth_only_objects): they have "source": "depth" and "hue": None.
+        find_bin: False when the bin is already known (it does not move): every blob is then returned as an object
+        ("bin": None), and the caller discards those in the bin. Looking for it again would not be safe: when the
+        arm hides part of the bin, a large object near the camera (a tall bottle) can be the largest blob."""
         color, depth, pose = self.capture()
         blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
         bin_blob, objects = None, []
-        if blobs:                       # largest blob = bin, plus the pieces of it that the filter split off
+        if not find_bin:                # the bin is known: every blob is a candidate object
+            objects = blobs
+        elif blobs:                     # largest blob = bin, plus the pieces of it that the filter split off
             bin_blob, objects = self._merge_into_bin(blobs[0], blobs[1:])
             bin_blob = self._locate(bin_blob, depth, pose)
         # objects of the same colour that overlap in the image: separate them in 3D
@@ -117,8 +136,9 @@ class HeadPerception(Perception):
             bin_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size, "top": float(np.percentile(pts[:, 2], 95))}
         elif bin_blob is not None:
             bin_blob["footprint"] = None
-        if self.debug_dir is not None:
-            save_debug_images(self.debug_dir, f"{self.CAMERA}_blobs", draw_blobs(color, {"bin": bin_blob, "objects": objects}))
+        if find_bin and (bin_blob is not None or objects):
+            # the caller saves the images itself when it does not look for the bin (it knows which are detections)
+            self.save_debug(objects, bin_blob)
         # objects outside the colour image, which only the (wider) depth camera sees
         objects += self._depth_only_objects(pose, bin_blob, objects)
         return {"bin": bin_blob, "objects": objects}
@@ -130,10 +150,14 @@ class HeadPerception(Perception):
         Both None if the blob has fewer than MIN_AREA points with a depth."""
         pts, _ = self._points(blob, depth, pose)
         if len(pts) < MIN_AREA:
-            blob["z_top"] = blob["xy_top"] = None
+            blob["z_top"] = blob["xy_top"] = blob["yaw_top"] = None
             return blob
         blob["z_top"] = float(np.percentile(pts[:, 2], 95))
         blob["xy_top"] = np.median(pts[pts[:, 2] > blob["z_top"] - self.TOP_BAND][:, :2], axis=0)
+        # a preliminary orientation of the top (a block's longer side), as the wrist camera measures it; from afar
+        # and at an angle it is rough: the wrist camera's grasp refinement confirms or corrects it
+        flat = pts[np.abs(pts[:, 2] - blob["z_top"]) < self.YAW_BAND][:, :2]
+        blob["yaw_top"] = top_orientation(flat, self.ROUND_RATIO)[0] if len(flat) >= self.YAW_MIN_PX else None
         return blob
 
     def surface_height(self, xy: np.ndarray, inner: float, outer: float, side: float | None = None) -> float | None:
@@ -264,9 +288,10 @@ class WristPerception(Perception):
     MIN_TOP_PX = 20              # pixels needed on the top surface
     TABLE_RING_PX = (10, 30)     # px, the ring around the target's blob where the table's height is measured
     ROUND_RATIO = 1.15           # top surfaces whose bounding rectangles vary less than this with the angle are round
+    BORDER_PX = 2                # px: a blob this close to the image's border is cut by it (whole=True)
     RING_RESIDUAL = 0.2          # a top whose points lie on a circle (residual / radius below this) is a ring: a cup's rim
 
-    def localize_grasp_point(self, target: dict) -> dict | None:
+    def localize_grasp_point(self, target: dict, whole: bool = False) -> dict | None:
         """Finds `target` (an object blob of HeadPerception: its "hue" and "xyz" are used) in the wrist camera's
         images and returns the centre of its top surface, e.g. a bottle's cap, or None if it is not seen:
             position   [x, y, z] of the centre of the top surface, base frame (m)
@@ -282,7 +307,9 @@ class WristPerception(Perception):
         along the camera's own axis would not do: the wrist camera looks 10-25 degrees off the vertical, so the
         points closest to it are the near side of the top (a cup's near rim, a block's near edge), not its centre.
         The depth camera measures nothing closer than 0.195 m: the camera must be at least that far from the top,
-        otherwise the top has no depth and what is found is a lower part of the object."""
+        otherwise the top has no depth and what is found is a lower part of the object.
+        whole: if True, None also when the target's blob touches the image's border (only part of its top is seen:
+        its centre and orientation would be wrong), e.g. on the belt, where a wrong correction costs the object."""
         # get the current wrist camera's images
         print("Localizing the grasp point")
         color, depth, pose = self.capture()
@@ -301,6 +328,12 @@ class WristPerception(Perception):
         if not candidates:
             return None
         _, blob, pts, (v, u) = min(candidates, key=lambda c: c[0])
+        h, w = blob["mask"].shape
+        ys, xs = np.nonzero(blob["mask"])
+        if whole and (ys.min() <= self.BORDER_PX or xs.min() <= self.BORDER_PX or ys.max() >= h - 1 - self.BORDER_PX
+                      or xs.max() >= w - 1 - self.BORDER_PX):
+            print("   the target is cut by the image's border: its top would be measured wrong")
+            return None
 
         # top surface: minimum depth seen from above, i.e. the highest points
         z = pts[:, 2]
@@ -323,8 +356,7 @@ class WristPerception(Perception):
         if self.debug_dir is not None:
             top_mask = np.zeros(blob["mask"].shape, bool)
             top_mask[v[top], u[top]] = True
-            save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures - 1}_top",
-                              draw_blobs(color, {"bin": None, "objects": [blob_from_mask(top_mask, blob)]}))
+            self.save_debug([blob_from_mask(top_mask, blob)], suffix="top")
         return result
 
     def _surface_height(self, blob: dict, color: np.ndarray, depth: np.ndarray, pose: Pose) -> float | None:
@@ -340,21 +372,5 @@ class WristPerception(Perception):
         return float(np.median(deproject(u, v, depth[v, u], self.K_color, pose)[:, 2]))
 
     def _top_orientation(self, xy: np.ndarray) -> tuple[float | None, tuple[float, float]]:
-        """Orientation of a top surface seen from above (points xy, base frame): its minimum-area bounding rectangle,
-        searched every degree over 90 degrees (extents between the 2nd and 98th percentile, robust to noise). The
-        smallest rectangle is aligned with a rectangular top's sides, also when they are almost equal (a square
-        block), where the principal axes would be ambiguous. Returns (direction of the longer side, or None when the
-        top is round, i.e. the rectangle's area hardly changes with the angle; (longer side, shorter side))."""
-        best, areas = None, []
-        for a in np.radians(np.arange(0, 90, 1.0)):
-            c, s = np.cos(a), np.sin(a)
-            u, v = xy @ [c, s], xy @ [-s, c]
-            eu, ev = np.subtract(*np.percentile(u, [98, 2])), np.subtract(*np.percentile(v, [98, 2]))
-            areas.append(eu * ev)
-            if best is None or eu * ev < best[0]:
-                best = (eu * ev, a, eu, ev)
-        _, a, eu, ev = best
-        size = (float(max(eu, ev)), float(min(eu, ev)))
-        if max(areas) / min(areas) < self.ROUND_RATIO:
-            return None, size
-        return float(a if eu >= ev else a + np.pi / 2), size
+        """Orientation of a top surface seen from above: see perception_utils.top_orientation."""
+        return top_orientation(xy, self.ROUND_RATIO)

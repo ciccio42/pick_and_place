@@ -41,6 +41,9 @@ class ArmController():
     FINGER_HALF_SPAN = 0.040            # m, open fingers' pads reach this far from the TCP across the fingers (+-15 mm along)
     EMPTY_GRASP = 0.004             # m, finger opening below which nothing is held
     LIFT_STEP = 0.02                # m, lift_up: lower the target by this much while it is out of reach
+    ALLOW_FLIP = True               # the IK may use the orientation turned by 180 deg about the gripper's axis
+                                    # (same grasp, the fingers are symmetric); False: exactly the one requested,
+                                    # e.g. to keep the wrist camera on a given side
     STEP_BY_STEP = False            # debug: wait for Enter before every motion of the arm and of the gripper
 
     def _pause(self, what: str) -> None:
@@ -196,9 +199,10 @@ class ArmController():
         Returns (q, position error, rotation error, the orientation it reaches: `orientation` or its flip)."""
         flipped = orientation @ np.diag([-1.0, -1.0, 1.0])         # 180 deg about the gripper's own z axis
         q0 = self.q
+        orientations = (orientation, flipped) if self.ALLOW_FLIP else (orientation,)
         candidates = [(*self.kinematics.solve(self.sim.data.qpos, position, rotation=R, q_start=start,
                                               orientation_cost=orientation_cost), R)
-                      for R in (orientation, flipped) for start in (q0, HOME)]
+                      for R in orientations for start in (q0, HOME)]
         reachable = [c for c in candidates if c[1] <= max_error] or candidates
         best_rot = min(c[2] for c in reachable)
         oriented = [c for c in reachable if c[2] <= best_rot + self.ORIENTATION_MARGIN]
