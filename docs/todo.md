@@ -27,4 +27,4 @@
 - 1. Improve placing
     - [] During place, divide the box in a grid for placing the object
 - [] Change perception from hsv to depth
-- [] Restructure with python packages
+- [X] Restructure with python packages
