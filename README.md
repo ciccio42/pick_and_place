@@ -36,6 +36,7 @@ One command installs the solution in a virtual environment (`.venv`) and runs it
 ```bash
 ./run.sh                               # all levels, all example scenes
 ./run.sh --levels 1 --scenes 0 3       # any option of main.py (below)
+./run.sh -- # online rendering
 ```
 
 It needs the system packages of the machine prepared with part 1 (`python3-venv`, `libegl1`, `libgl1`); the
