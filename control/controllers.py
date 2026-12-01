@@ -224,6 +224,12 @@ class StaticController(Controller):
         
         # Phase 2 - Pre-grasp
         result = self.wrist_camera.localize_grasp_point(obj)
+        if result is None:
+            # not found by the wrist camera: the head camera's estimate of the top (centre, height, orientation)
+            logger.warning("grasp refinement: the object was not found by the wrist camera, the head's estimate is used")
+            xy = obj["xy_top"] if obj.get("xy_top") is not None else obj["xyz"][:2]
+            top = obj["z_top"] if obj.get("z_top") is not None else z
+            result = {"position": np.array([xy[0], xy[1], top]), "table_z": None, "yaw": obj.get("yaw_top")}
         
         # Phase 2.1 - Move towards the grasp point
         table_z = result["table_z"] if result["table_z"] is not None else bz   # measured around the object
