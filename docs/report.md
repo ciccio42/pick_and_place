@@ -48,6 +48,7 @@ vertical only up to a TCP height of about 0.13 m. Above that a small tilt is acc
 
 **Level 2.** The release adapts to the box measured in each scene:
 
+- the tallest objects first, so the bottles stand on the empty floor and the lower objects go beside or on top;
 - the centre first, then the slot where the contents are lowest;
 - the object's bottom 1.5 cm below the rim, or above the contents if they are higher;
 - the gripper's body always above the rim.
@@ -71,7 +72,7 @@ These are the example scenes, run with `python -m eval.eval_pick_and_place`.
 | Level | Objects | Picked | In the container | Upright (or balls) | Time per scene |
 |---|---|---|---|---|---|
 | 1, tray | 40 | 40 | **40/40** | 38 | 42–76 s |
-| 2, box | 36 | 36 | **35/36** | 33 | 36–64 s |
+| 2, box | 36 | 36 | **36/36** | 34 | 36–65 s |
 | 3, conveyor | 46 | 46 | **45/46** | 32 | 61–116 s |
 
 The table below shows the main steps. `docs/level_*.md` lists every change with its measurements.
@@ -94,8 +95,6 @@ The depth backup was tested by turning one object grey, which no hue matches. Th
   - In `pub_L3_07`, a cup was released onto a hidden bottle and bounced out of the tray.
   - Filling the tray from its far end, without reusing a slot, fixes that scene. Level 3 still loses one object, now
     in `pub_L3_09`, which I did not analyse.
-  - The narrow box keeps the lowest-contents rule; unmeasured slots now come last. It loses one object in
-    `pub_L2_02`: 35/36, against 36/36 with the first version of the rule.
 - **Depth backup on the conveyor.** The moving belt and the arm over it produce clusters that are not objects, and
   the gripper closed on nothing many times. The backup is therefore disabled on level 3, where an object with an
   unknown colour would be missed. A saturated belt colour would also break the colour segmentation.

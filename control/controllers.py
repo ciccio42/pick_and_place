@@ -90,7 +90,7 @@ class Controller():
         level 1 tray, about 20-25 mm for the narrow box of level 2).
         A deep container (rim more than DEEP_CONTAINER above table_z, the box of level 2) is narrow: its slots are a
         few cm apart, and the objects are stacked where what is already in it is lowest (the centre first, then the
-        lowest slot, unmeasured slots last, then the farthest from the objects already released).
+        lowest slot, unmeasured slots first, then the farthest from the objects already released).
         A low container (the tray of levels 1 and 3) is filled from its far end: the slots in order of distance from the robot's base, farthest
         first, so the arm always releases on the free side, nearer to itself. A slot already used is never used again,
         whatever the head camera sees there (an object in it can be hidden by the arm or by taller objects: unseen is
@@ -110,7 +110,9 @@ class Controller():
         if fp["top"] - table_z > self.DEEP_CONTAINER:
             if not self.placed_xy:
                 return slots[0]
-            return min(slots, key=lambda p: (round(self._container_top_near(p, default=np.inf), 2),
+            # an unmeasured slot counts as the lowest: in the box it is usually hidden behind a tall bottle standing
+            # in front of it, i.e. free
+            return min(slots, key=lambda p: (round(self._container_top_near(p, default=-np.inf), 2),
                                              -min(np.hypot(*(p - q)) for q in self.placed_xy)))
         slots.sort(key=lambda p: -np.hypot(*p))                 # far end first (the base is the frame's origin)
         tops = [self._container_top_near(p, default=np.nan) for p in slots]
@@ -208,7 +210,10 @@ class Controller():
 class StaticController(Controller):
     """Levels 1 and 2: the objects stand still on the table. Blocking, one object per step: the head camera
     localizes the container and the objects once, at the first step; every step then picks and places one object, the
-    nearest to the container first."""
+    nearest to the container first (in the narrow box of level 2, the tallest first).
+    """
+    NARROW_CONTAINER = 0.20         # m, a container footprint narrower than this is the box of level 2 (~0.16 m; the
+                                    # tray is ~0.26 m)
 
     def step(self) -> bool:
         """Handles one object per call, blocking: every motion advances the time until it is over.
@@ -221,6 +226,13 @@ class StaticController(Controller):
             if self.container is not None and self.container["xyz"] is not None:
                 self.objects = sorted((o for o in self.objects if o["xyz"] is not None),
                                       key=lambda o: np.hypot(*(o["xyz"][:2] - self.container["xyz"][:2])))
+                fp = self.container.get("footprint")
+                if fp is not None and max(fp["size"]) < self.NARROW_CONTAINER:
+                    # narrow box (level 2): the tallest objects first, standing on its empty floor; the lower ones
+                    # fit next to them or on top. A tall bottle released last, onto a crowded box, topples out
+                    # (stable sort: nearest to the container first among equally tall objects)
+                    self.objects.sort(key=lambda o: -round(o["z_top"] if o.get("z_top") is not None else o["xyz"][2],
+                                                           2))
         self.step_count += 1
 
         if self.done or self.container is None or self.container["xyz"] is None or not self.objects:
