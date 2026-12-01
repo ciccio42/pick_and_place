@@ -6,7 +6,7 @@
 # Lv. 1
 - [X] Create a Perception Class that localizes objects in the scene
 
-- [] Control module: 
+- [X] Control module: 
     
     - [X] Phase 1 - Move Towards the target object
     
@@ -21,3 +21,9 @@
     - [X] Implement pre-grasp refinement
 
     - [X] Implement placing in free-spot
+
+
+# Overall
+- [] Change perception from hsv to depth
+- [] Restructure with python package
+- [] During place, divide the box

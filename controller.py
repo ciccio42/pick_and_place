@@ -243,21 +243,24 @@ class StaticController(Controller):
 class BeltController(Controller):
     """Level 3: the objects arrive on the conveyor, which moves them towards -y. Dynamic: every step starts with
     the head camera's perception (_perceive), which updates the tracks of the objects on the belt (where each one
-    was, and when) and from them the belt's speed and height. Then the step either
-        - waits a short time (WAIT), the gripper ready over the pick line, if no object can be intercepted yet; or
-        - intercepts the next object (_intercept): it predicts when the object crosses a pick line (a line across
-          the belt), brings the open gripper there beforehand, at the object's grasp height, its fingers on the two
-          sides of the object's path, and closes them when the object is between them; then lifts it and places it
-          into the bin as in the static levels (Controller._lift, Controller._place).
-    The perception goes on while the gripper waits on the line, so the predicted crossing time is refined until
-    the fingers close."""
+    was, and when) and from them the belt's speed and height. Then:
+        1. as soon as an object is localized, the arm moves towards it (_approach): over where the object will be,
+           at a height that clears the tallest objects;
+        2. the object picked is always the most downstream one on the belt (the first to arrive, the closest to
+           the bin and to the belt's end), among those that can still be reached;
+        3. once the belt's speed is known the object is intercepted (_intercept): the open gripper goes down ahead
+           of it, at its grasp height, the fingers on the two sides of its path, and closes when the object is
+           between them; then it is lifted and placed into the bin as in the static levels (Controller._lift,
+           Controller._place). After the release the next step moves straight towards the next detected object.
+    The perception goes on while the gripper waits ahead of the object, so the predicted crossing time is refined
+    until the fingers close. With no object detected, the gripper waits (WAIT s per step) over the belt."""
 
-    PICK_LINES = (0.0, -0.10, -0.20, -0.30)  # m, y of the lines across the belt where objects are intercepted: the
-                                    # earliest that can be reached is used (downstream ones are closer to the bin)
+    PICK_Y = (-0.30, 0.10)          # m, stretch of the belt (y) where objects are intercepted (reachable from above)
     STRAIGHT_SPEED = 0.2            # m/s, the arm's straight motions (faster than for the static levels)
     VIEW_Y = (-0.12, 0.36)          # m, stretch of the belt (y) where the head camera measures the objects well
     WAIT = 0.2                      # s, simulated time of a step that only waits
-    APPROACH_TIME = 4.0             # s, to bring the gripper from where it waits down to the grasp pose
+    MOVE_TIME = 1.0                 # s, a joint-space move over the object (ArmController.move_to's duration)
+    DESCEND_TIME = 2.5              # s, from over the object down to the grasp pose (pre_grasp)
     CLOSE_LEAD = 0.1                # s, the fingers start closing this long before the object reaches the line
     GRASP_WAIT = 0.3                # s, the fingers settle on the object before the lift (the belt drags it)
     MATCH_DIST = 0.04               # m, an observation belongs to a track if this close to where the track predicts it
@@ -266,7 +269,7 @@ class BeltController(Controller):
     IDLE_TIMEOUT = 30.0             # s without any object on the belt: the scene is over
     BELT_RING = (0.04, 0.065, 0.02) # m, the belt's height is measured beside an object: from, to (along x), within (y)
     FINGERTIP_ABOVE_BELT = 0.005    # m, the fingertips stay this far above the belt
-    READY_CLEARANCE = 0.03          # m, the waiting fingertips are this far above the tallest objects
+    READY_CLEARANCE = 0.03          # m, the fingertips are this far above the tallest objects when over the belt
 
     def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
         super().__init__(sim, debug_dir)
@@ -367,15 +370,21 @@ class BeltController(Controller):
         return now + (self._position(tr, now)[1] - line) / self.speed
 
     # ------------------------------------------------------------ control
+    # the gripper's x axis along the belt (y): the fingers close across it, along x, on the two sides of the path
+    GRASP_R = down_rotation(np.pi / 2)
+
     def step(self) -> bool:
-        """Perceives; intercepts the next object if there is time to get to it, otherwise waits WAIT s.
-        Returns False when no object has been seen on the belt for IDLE_TIMEOUT s."""
+        """Perceives; moves towards the most downstream object, or intercepts it once its speed is known; with no
+        object, waits WAIT s. Returns False when no object has been seen on the belt for IDLE_TIMEOUT s."""
         self.step_count += 1
         self._perceive()
         now = self.sim.time
-        target = self._next_target(now)
-        if target is not None:
-            self._intercept(*target)
+        tr = self._next_target(now)
+        if tr is not None:
+            if self.speed is None or len(tr["obs"]) < 2 or self._belt_z() is None or self.bin is None:
+                self._approach(tr)          # localized, not yet measured: get closer, then perceive again
+            else:
+                self._intercept(tr)
             return not self.done
         if now - self.last_seen > self.IDLE_TIMEOUT:
             print("no object on the belt any more: done")
@@ -385,62 +394,61 @@ class BeltController(Controller):
                       f"y {o[0, 2]:.2f} -> {o[-1, 2]:.2f}, x {np.median(o[:, 1]):.3f}")
             self.done = True
             return False
-        self._wait_ready()
+        self.sim.step(max(1, int(round(self.WAIT / self.sim.model.opt.timestep))))
         return True
 
-    def _next_target(self, now: float) -> tuple[dict, float] | None:
-        """The object to intercept next and the pick line: the earliest crossing of a pick line that is at least
-        APPROACH_TIME away. Tracks that can no longer be reached on any line are marked "missed"."""
-        if self.speed is None or self.bin is None or self._belt_z() is None:
-            return None
-        best = None
+    def _next_target(self, now: float) -> dict | None:
+        """The most downstream object on the belt (lowest predicted y) that can still be reached: it must not get
+        past PICK_Y[0] before the gripper gets down to it. Tracks that cannot be reached any more are "missed"."""
+        best, best_y = None, np.inf
         for tr in self.tracks:
-            if tr["state"] != "on belt" or len(tr["obs"]) < 2:
+            if tr["state"] != "on belt":
                 continue
-            times = [(self._crossing_time(tr, line), line) for line in self.PICK_LINES]
-            ok = [(t, line) for t, line in times if t - now >= self.APPROACH_TIME]
-            if not ok:
-                if max(t for t, _ in times) < now:
-                    tr["state"] = "missed"
-                    print(f"   object at x {self._position(tr, now)[0]:.3f} passed every pick line: missed")
+            y = self._position(tr, now)[1]
+            if self.speed is not None and y - self.speed * (self.MOVE_TIME + self.DESCEND_TIME) < self.PICK_Y[0]:
+                tr["state"] = "missed"
+                print(f"   object at x {self._position(tr, now)[0]:.3f}, y {y:.2f}: out of reach before the gripper "
+                      f"gets there, missed")
                 continue
-            t, line = min(ok)
-            if best is None or t < best[0]:
-                best = (t, tr, line)
-        return None if best is None else (best[1], best[2])
+            if y < best_y:
+                best, best_y = tr, y
+        return best
 
-    def _ready_pose(self, x: float, line: float) -> np.ndarray:
-        """Where the gripper waits: over the pick line, the fingertips over the tallest objects."""
-        arm = self.controller
-        return np.array([x, line, self._belt_z() + self.MAX_OBJECT_HEIGHT + self.READY_CLEARANCE
-                         + arm.FINGERTIP_BELOW_TCP])
+    def _hover_z(self) -> float:
+        """TCP height over the belt: the fingertips READY_CLEARANCE over the tallest objects."""
+        belt = self._belt_z()
+        belt = self.bin["xyz"][2] if belt is None and self.bin is not None else (belt or 0.0)
+        return belt + self.MAX_OBJECT_HEIGHT + self.READY_CLEARANCE + self.controller.FINGERTIP_BELOW_TCP
 
-    def _wait_ready(self) -> None:
-        """Waits WAIT s, the open gripper over the first pick line (once the belt's position is known)."""
-        arm = self.controller
-        moving = [tr for tr in self.tracks if tr["state"] == "on belt"]
-        if moving and self._belt_z() is not None and not getattr(self, "_at_ready", False):
-            x = float(np.median([self._position(tr, self.sim.time)[0] for tr in moving]))
-            arm.move_towards(self._ready_pose(x, self.PICK_LINES[0]), self.GRASP_R)
-            self._at_ready = True
-            return
-        self.sim.step(max(1, int(round(self.WAIT / self.sim.model.opt.timestep))))
+    def _intercept_y(self, tr: dict, lead: float) -> float:
+        """Where (y) the object will be `lead` s from now, kept within PICK_Y (if it is still upstream of PICK_Y,
+        the gripper waits for it at PICK_Y[1])."""
+        y = self._position(tr, self.sim.time)[1] - (self.speed or 0.0) * lead
+        return float(np.clip(y, *self.PICK_Y))
 
-    # the gripper's x axis along the belt (y): the fingers close across it, along x, on the two sides of the path
-    GRASP_R = down_rotation(np.pi / 2)
+    def _approach(self, tr: dict) -> None:
+        """Moves the open gripper over where the object will be after the move, at the hover height."""
+        x, _ = self._position(tr, self.sim.time)
+        y = self._intercept_y(tr, self.MOVE_TIME)
+        print(f"Approach: towards the object at x {x:.3f}, over y {y:.2f} (t {self.sim.time:.1f} s)")
+        self.controller.move_towards(np.array([x, y, self._hover_z()]), self.GRASP_R)
 
-    def _intercept(self, tr: dict, line: float) -> None:
-        """Picks the track's object on `line` and places it into the bin."""
+    def _intercept(self, tr: dict) -> None:
+        """Picks the track's object ahead of it on the belt and places it into the bin."""
         arm, R = self.controller, self.GRASP_R
         now = self.sim.time
         x, _ = self._position(tr, now)
+        tcp, _ = arm.tcp()
+        # over the belt already (after _approach): only the descent; otherwise the move over the object first
+        over_belt = abs(tcp[0] - x) < 0.05 and abs(tcp[2] - self._hover_z()) < 0.03
+        lead = self.DESCEND_TIME + (0.0 if over_belt else self.MOVE_TIME)
+        line = self._intercept_y(tr, lead)
         z_top = float(np.median(np.array(tr["obs"])[:, 3]))
         belt_z = self._belt_z()
         print(f"Intercept: object at x {x:.3f}, top z {z_top:.3f}, on line y {line:.2f} at t "
               f"{self._crossing_time(tr, line):.1f} s (now {now:.1f} s, belt {1000 * self.speed:.0f} mm/s)")
-        self._at_ready = False
         arm.open_gripper()
-        if not (arm.reach(self._ready_pose(x, line), R)
+        if not ((over_belt or arm.reach(np.array([x, line, self._hover_z()]), R))
                 and arm.pre_grasp(np.array([x, line, z_top]), R, table_z=belt_z + self.FINGERTIP_ABOVE_BELT)):
             print("   grasp pose out of reach")
             tr["state"] = "missed"
@@ -457,7 +465,7 @@ class BeltController(Controller):
             print("   grasp missed")
             tr["state"] = "missed"
             tcp, _ = arm.tcp()
-            arm.lift_up([tcp[0], tcp[1], self._ready_pose(x, line)[2]], R)
+            arm.lift_up([tcp[0], tcp[1], self._hover_z()], R)
             return
         tr["state"] = "picked"
         # nothing stands between the belt and the bin: the bottom clears the belt and the bin's rim
