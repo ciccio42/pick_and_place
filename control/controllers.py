@@ -91,10 +91,10 @@ class Controller():
         A deep container (rim more than DEEP_CONTAINER above table_z, the box of level 2) is narrow: its slots are a
         few cm apart, and the objects are stacked where what is already in it is lowest (the centre first, then the
         lowest slot, unmeasured slots first, then the farthest from the objects already released).
-        A low container (the tray of levels 1 and 3) is filled from its far end: the slots in order of distance from the robot's base, farthest
-        first, so the arm always releases on the free side, nearer to itself. A slot already used is never used again,
-        whatever the head camera sees there (an object in it can be hidden by the arm or by taller objects: unseen is
-        not empty). A free slot where the head camera measures something higher than the container's floor
+        A low container (the tray of levels 1 and 3): the centre first, then the free slot farthest from the objects
+        already released, so the objects are spread out and one that topples hits nothing. A slot already used is
+        never used again, whatever the head camera sees there (an object in it can be hidden by the arm: unseen is not
+        empty); a slot where the head camera measures something higher than the container's floor
         (OCCUPIED_ABOVE_FLOOR, e.g. an object that rolled there) is skipped too. When no slot is left, the one where
         what is in the container is lowest (unmeasured slots last), then the farthest from the objects already
         released. If the container is only partly visible, the footprint is the visible part, and the slots stay in it,
@@ -114,13 +114,15 @@ class Controller():
             # in front of it, i.e. free
             return min(slots, key=lambda p: (round(self._container_top_near(p, default=-np.inf), 2),
                                              -min(np.hypot(*(p - q)) for q in self.placed_xy)))
-        slots.sort(key=lambda p: -np.hypot(*p))                 # far end first (the base is the frame's origin)
+        if not self.placed_xy:
+            return slots[0]                                       # the centre
         tops = [self._container_top_near(p, default=np.nan) for p in slots]
         floor = np.nanmin(tops) if not np.all(np.isnan(tops)) else np.nan  # the lowest measured: the container's floor
-        used = [any(np.hypot(*(p - q)) < self.SAME_SLOT for q in self.placed_xy) for p in slots]
-        for p, top, u in zip(slots, tops, used):
-            if not u and not (top > floor + self.OCCUPIED_ABOVE_FLOOR):    # unmeasured (nan) counts as free
-                return p
+        free = [p for p, top in zip(slots, tops)
+                if not any(np.hypot(*(p - q)) < self.SAME_SLOT for q in self.placed_xy)      # never used
+                and not top > floor + self.OCCUPIED_ABOVE_FLOOR]                           # unmeasured (nan): free
+        if free:        # spread out: the farthest from the objects already released (a toppling bottle hits nothing)
+            return max(free, key=lambda p: min(np.hypot(*(p - q)) for q in self.placed_xy))
         # every slot used or occupied: the lowest measured (unmeasured last), then the farthest from the objects
         return min(zip(slots, tops), key=lambda st: (np.inf if np.isnan(st[1]) else round(st[1], 2),
                                                      -min(np.hypot(*(st[0] - q)) for q in self.placed_xy)))[0]
