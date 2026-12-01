@@ -51,9 +51,10 @@ vertical only up to a TCP height of about 0.13 m. Above that a small tilt is acc
 - the object's bottom 1.5 cm below the rim, or above the contents if they are higher;
 - the gripper's body always above the rim.
 
-**Release slot in the tray (levels 1 and 3).** The tray is filled from its far end: the 3 × 3 slots in order of
-distance from the robot's base, farthest first. A slot already used is never used again, whatever the head camera sees
-there, because an object in it can be hidden by the arm.
+**Release slot in the tray (levels 1 and 3).** The first object goes to the centre, away from the walls. Each next
+object goes to the free slot of a 3 × 3 grid farthest from the objects already released, so that a bottle that topples
+hits nothing. A slot already used is never used again, whatever the head camera sees there, because an object in it
+can be hidden by the arm.
 
 **Level 3.** The conveyor is handled as a tracking problem:
 
@@ -69,9 +70,9 @@ These are the example scenes, run with `python -m eval.eval_pick_and_place`.
 
 | Level | Objects | Picked | In the container | Upright (or balls) | Time per scene |
 |---|---|---|---|---|---|
-| 1, tray | 40 | 40 | **40/40** | 38 | 42–76 s |
+| 1, tray | 40 | 40 | **40/40** | 39 | 42–76 s |
 | 2, box | 36 | 36 | **36/36** | 34 | 36–65 s |
-| 3, conveyor | 46 | 46 | **45/46** | 32 | 61–116 s |
+| 3, conveyor | 46 | 46 | **46/46** | 32 | 61–107 s |
 
 The table below shows the main steps. `docs/level_*.md` lists every change with its measurements.
 
@@ -82,6 +83,7 @@ The table below shows the main steps. `docs/level_*.md` lists every change with 
 | Depth search outside the colour image | 1 | 38/40 in the tray | 40/40 |
 | Release adapted to the box | 2 | 33/36 in the box, 30 upright | 36/36, 34 upright |
 | Head yaw, less tilt, retries, inclined descent | 3 | 41/46 in the tray | 45/46 |
+| Release slots spread out, used slots never reused | 3 | 45/46 in the tray | 46/46 |
 
 The depth backup was tested by turning one object grey, which no hue matches. The colour filter alone found it in
 1/10 scenes on level 1 and 2/10 on level 2. With the depth backup it ended in the container in 10/10 on both levels.
@@ -89,14 +91,13 @@ The depth backup was tested by turning one object grey, which no hue matches. Th
 ## What does not work, and why
 
 - **Release slot from what the camera sees.** Choosing the slot only from the head camera's view of the container
-  fails when the arm hides an object already released: its slot has no depth points and counts as empty.
-  - In `pub_L3_07`, a cup was released onto a hidden bottle and bounced out of the tray.
-  - Filling the tray from its far end, without reusing a slot, fixes that scene. Level 3 still loses one object, now
-    in `pub_L3_09`, which I did not analyse.
+  fails when the arm hides an object already released: its slot has no depth points and counts as empty. In
+  `pub_L3_07`, a cup was released onto a hidden bottle and bounced out of the tray. In the tray, slots already used
+  are now remembered. The box still relies on the camera, with an unseen slot counted as free.
 - **Depth backup on the conveyor.** The moving belt and the arm over it produce clusters that are not objects, and
   the gripper closed on nothing many times. The backup is therefore disabled on level 3, where an object with an
   unknown colour would be missed. A saturated belt colour would also break the colour segmentation.
-- **Objects lying down.** In level 3, 13 of the 45 placed objects lie down, mostly tall objects grasped while moving.
+- **Objects lying down.** In level 3, 14 of the 46 placed objects lie down, mostly tall objects grasped while moving.
   In level 2, a low object drops 8–9 cm into an empty box.
 - **No recovery.** A missed grasp on the belt is not retried. On the static levels the scene is localized once, not
   after each pick.
