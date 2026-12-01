@@ -11,5 +11,5 @@ python3 -m venv .venv
 pip install -r requirements.txt
 
 # Check setup
-python utils/check_setup.py
+python tools/check_setup.py
 ```

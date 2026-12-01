@@ -3,7 +3,7 @@ pose (centre between the fingertips, base frame) to the six joint angles.
 
 Inverse kinematics is a bounded nonlinear least-squares problem solved with mujoco.minimize.least_squares
 (Levenberg-Marquardt, the approach of MuJoCo's IK tutorial), with analytic Jacobians (mj_jac, mjd_subQuat).
-No external IK library. Constants and stateless helpers are in utils/kinematics_utils.py."""
+No external IK library. Constants and stateless helpers are in control/kinematics_utils.py."""
 from __future__ import annotations
 
 import io
@@ -12,7 +12,7 @@ import mujoco
 import numpy as np
 from mujoco import minimize
 
-from utils.kinematics_utils import ARM_JOINTS, HOME, down_rotation, quat_from_mat, rotation_angle, tcp_pose
+from control.kinematics_utils import ARM_JOINTS, HOME, top_down_orientation, quat_from_mat, rotation_angle, tcp_pose
 
 
 class Kinematics:
@@ -30,6 +30,8 @@ class Kinematics:
     vertical, for the grasp pose low over the object where the exact pose is reachable. Check the returned errors."""
 
     def __init__(self, model: mujoco.MjModel, orientation_cost: float = 0.03, posture_cost: float = 1e-3) -> None:
+        """Works on its own MjData copy of `model` (the simulation's state is never touched). orientation_cost and
+        posture_cost: default weights of the orientation and posture residuals (see solve)."""
         self.model = model
         self.data = mujoco.MjData(model)
         self.qadr = np.array([model.joint(j).qposadr[0] for j in ARM_JOINTS])
@@ -53,7 +55,7 @@ class Kinematics:
         copy); q_start: initial guess for the six joints (default: their current value); orientation_cost: for this
         call only (default: the constructor's). Returns (q, position_error_m, rotation_error_rad), both of the TCP."""
         position = np.asarray(position, float)
-        R_goal = down_rotation(yaw) if rotation is None else rotation
+        R_goal = top_down_orientation(yaw) if rotation is None else rotation
         quat_goal = quat_from_mat(R_goal)
         w_rot = self.orientation_cost if orientation_cost is None else orientation_cost
         self.data.qpos[:] = qpos

@@ -1,21 +1,24 @@
-"""The perception: from a camera's colour and depth images to the bin, the objects and the grasp points, in 3D.
+"""The perception: from a camera's colour and depth images to the container, the objects and the grasp points, in 3D.
 
-    Perception          a camera of the scene: reads its images, aligns depth to colour, locates blobs in 3D
-    HeadPerception      the egocentric camera, fixed: the bin and the objects, once at the start
-    WristPerception     the wrist camera, moving with the arm: the grasp point of one object, from above it
+    Camera          a camera of the cell: reads its images, aligns depth to colour, locates blobs in 3D
+    HeadCamera      the fixed head camera: the container and the objects (once at the start, or at every step on
+                    the conveyor)
+    WristCamera     the eye-in-hand camera, moving with the arm: the grasp point of one object, from above it
 
-Their stateless building blocks are in utils/perception_utils.py."""
+Their stateless building blocks are in perception/vision_utils.py."""
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy import ndimage
-import cv2
 
-from utils.perception_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, circle_fit, deproject,
+from perception.vision_utils import (MIN_AREA, align_depth_to_color, blob_from_mask, camera_pose, circle_fit, deproject,
                                     draw_blobs, find_blobs, hsv_mask, hue_distance, min_area_rectangle,
                                     save_debug_images, top_orientation)
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:                   # only for the type hints: importing env sets MUJOCO_GL
     from env import Sim
@@ -23,7 +26,7 @@ if TYPE_CHECKING:                   # only for the type hints: importing env set
 Pose = tuple[np.ndarray, np.ndarray]    # (R, t): a camera's rotation and position in the base frame
 
 
-class Perception():
+class Camera():
     """One camera of the scene ("head" or "wrist"): reads its images, aligns the depth to the colour image and
     locates blobs in 3D, in the base frame. The subclasses add what is specific to each camera."""
 
@@ -49,17 +52,18 @@ class Perception():
         self.n_captures += 1
         return color, depth, camera_pose(self.sim, self.CAMERA)
 
-    def save_debug(self, objects: list[dict] | None = None, bin_blob: dict | None = None, suffix: str = "blobs") -> None:
-        """Debug: saves the last captured images (<camera>_<n>_color.png, _depth.png) and, if objects or bin_blob
+    def save_debug(self, objects: list[dict] | None = None, container_blob: dict | None = None,
+                   suffix: str = "blobs") -> None:
+        """Debug: saves the last captured images (<camera>_<n>_color.png, _depth.png) and, if objects or container_blob
         are given, the colour image with them drawn on it (<camera>_<n>_<suffix>.png). Nothing without debug_dir.
         Called only when something was detected: the images without detections are not saved."""
         if self.debug_dir is None:
             return
         prefix = f"{self.CAMERA}_{self.n_captures - 1}"
         save_debug_images(self.debug_dir, prefix, self.last_color, self.last_depth)
-        if objects or bin_blob is not None:
+        if objects or container_blob is not None:
             save_debug_images(self.debug_dir, f"{prefix}_{suffix}",
-                              draw_blobs(self.last_color, {"bin": bin_blob, "objects": objects or []}))
+                              draw_blobs(self.last_color, {"container": container_blob, "objects": objects or []}))
 
     def _locate(self, blob: dict, depth: np.ndarray, pose: Pose | None = None) -> dict:
         """Adds the blob's 3D position: the centroid pixel's ray, at the median depth of the blob's valid pixels.
@@ -81,67 +85,74 @@ class Perception():
         return deproject(u, v, depth[v, u], self.K_color, pose), (v, u)
 
 
-class HeadPerception(Perception):
-    """The egocentric camera, fixed beside the arm: sees the whole table. Finds the bin and the objects."""
+class HeadCamera(Camera):
+    """The egocentric camera, fixed beside the arm: sees the whole table. Finds the container and the objects."""
 
     CAMERA = "head"
-    # merging the pieces of the bin (see _merge_into_bin)
-    BIN_MAX_GAP_PX = 40          # px, in the image
-    BIN_MAX_DIST_M = 0.2         # m, in 3D: the container is at most 0.26 m wide and at the start no object is over it
-    BIN_MAX_HUE_DIFF = 0.04
+    # merging the pieces of the container (see _merge_into_container)
+    CONTAINER_MAX_GAP_PX = 40          # px, in the image
+    CONTAINER_MAX_DIST_M = 0.2         # m, in 3D: the container is at most 0.26 m wide and at the start no object is
+                                       # over it
+    CONTAINER_MAX_HUE_DIFF = 0.04
     # splitting overlapping objects of one colour (see _split_by_depth)
     SPLIT_CELL_M = 0.005         # m, side of the top-down grid
     SPLIT_CLOSE_CELLS = 1        # cells: closing that bridges the depth noise inside one object
     # objects outside the colour image, found in the depth image alone (see _depth_only_objects)
-    DEPTH_HEIGHT = (0.01, 0.25)  # m above the table: an object's points (lower: the table, the bin's floor; higher: arm)
+    DEPTH_HEIGHT = (0.01, 0.25)  # m above the table: an object's points (lower: the table, the container's floor;
+                                 # higher: arm)
     DEPTH_BASE_CLEAR = 0.15      # m, points closer than this to the robot's base (x, y) belong to the arm
     DEPTH_MIN_PX = 100           # pixels: smaller groups are noise
     DEPTH_SAME_OBJECT = 0.05     # m: a group this close to an object found in colour is that object's part
-    DEPTH_BIN_WALL_DIST = 0.22   # m from the bin's centre, and
-    DEPTH_BIN_RIM_TOL = 0.015    # m from its rim height: a group there is a piece of the bin's wall
+    DEPTH_CONTAINER_WALL_DIST = 0.22   # m from the container's centre, and
+    DEPTH_CONTAINER_RIM_TOL = 0.015    # m from its rim height: a group there is a piece of the container's wall
     TOP_BAND = 0.01              # m, an object's top surface: its points within this of its highest one (_top)
-    YAW_BAND = 0.005             # m, the flat top used for its orientation (as WristPerception.TOP_TOL)
+    YAW_BAND = 0.005             # m, the flat top used for its orientation (as WristCamera.TOP_TOL)
     YAW_MIN_PX = 20              # points needed for it
-    ROUND_RATIO = 1.15           # as WristPerception's: a top whose bounding rectangles vary less is round
+    ROUND_RATIO = 1.15           # as WristCamera's: a top whose bounding rectangles vary less is round
 
-    def localize_objects(self, find_bin: bool = True) -> dict:
-        """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
-        objects. Returns {"bin": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for a blob's
-        fields ("xyz": a point of its visible surface, base frame). The bin also has "footprint": the rectangle it
-        covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across), "top": rim height} in m,
-        or None. Objects outside the colour image, seen only by the depth camera, are added at the end of the list
+    def localize_objects(self, find_container: bool = True) -> dict:
+        """Finds the container and the objects with an HSV filter: the largest saturated blob is the container, the
+        others are objects. Returns {"container": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for
+        a blob's fields ("xyz": a point of its visible surface, base frame). The container also has "footprint": the
+        rectangle it covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across), "top": rim
+        height} in m, or None. Objects outside the colour image, seen only by the depth camera, are added at the end of
+        the list
         (see _depth_only_objects): they have "source": "depth" and "hue": None.
-        find_bin: False when the bin is already known (it does not move): every blob is then returned as an object
-        ("bin": None), and the caller discards those in the bin. Looking for it again would not be safe: when the
-        arm hides part of the bin, a large object near the camera (a tall bottle) can be the largest blob."""
+        find_container: False when the container is already known (it does not move): every blob is then returned as an
+        object
+        ("container": None), and the caller discards those in the container. Looking for it again would not be safe:
+        when the arm hides part of the container, a large object near the camera (a tall bottle) can be the largest
+        blob."""
         color, depth, pose = self.capture()
         blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
-        bin_blob, objects = None, []
-        if not find_bin:                # the bin is known: every blob is a candidate object
+        container_blob, objects = None, []
+        if not find_container:                # the container is known: every blob is a candidate object
             objects = blobs
-        elif blobs:                     # largest blob = bin, plus the pieces of it that the filter split off
-            bin_blob, objects = self._merge_into_bin(blobs[0], blobs[1:])
-            bin_blob = self._locate(bin_blob, depth, pose)
+        elif blobs:                     # largest blob = container, plus the pieces of it that the filter split off
+            container_blob, objects = self._merge_into_container(blobs[0], blobs[1:])
+            container_blob = self._locate(container_blob, depth, pose)
         # objects of the same colour that overlap in the image: separate them in 3D
         objects = [self._locate(p, depth, pose) for o in objects for p in self._split_by_depth(o, depth, pose)]
         for o in objects:
             self._top(o, depth, pose)
-        if bin_blob is not None and bin_blob["valid_px"] >= MIN_AREA:
-            # the bin seen from above: minimum-area rectangle of its 3D points (rim and floor). Its centre is within
-            # a few mm of the bin's, while the blob's centre pixel is not (perspective, parts hidden by the arm).
-            # If the bin is partly out of the colour image, the rectangle covers only the visible part, which is
-            # still inside the bin.
-            pts, _ = self._points(bin_blob, depth, pose)
+        if container_blob is not None and container_blob["valid_px"] >= MIN_AREA:
+            # the container seen from above: minimum-area rectangle of its 3D points (rim and floor). Its centre is
+            # within a few mm of the container's, while the blob's centre pixel is not (perspective, parts hidden by the
+            # arm).
+            # If the container is partly out of the colour image, the rectangle covers only the visible part, which is
+            # still inside the container.
+            pts, _ = self._points(container_blob, depth, pose)
             centre, yaw, size = min_area_rectangle(pts[:, :2])
-            bin_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size, "top": float(np.percentile(pts[:, 2], 95))}
-        elif bin_blob is not None:
-            bin_blob["footprint"] = None
-        if find_bin and (bin_blob is not None or objects):
-            # the caller saves the images itself when it does not look for the bin (it knows which are detections)
-            self.save_debug(objects, bin_blob)
+            container_blob["footprint"] = {"centre": centre, "yaw": yaw, "size": size,
+                                           "top": float(np.percentile(pts[:, 2], 95))}
+        elif container_blob is not None:
+            container_blob["footprint"] = None
+        if find_container and (container_blob is not None or objects):
+            # the caller saves the images itself when it does not look for the container (it knows which are detections)
+            self.save_debug(objects, container_blob)
         # objects outside the colour image, which only the (wider) depth camera sees
-        objects += self._depth_only_objects(pose, bin_blob, objects)
-        return {"bin": bin_blob, "objects": objects}
+        objects += self._depth_only_objects(pose, container_blob, objects)
+        return {"container": container_blob, "objects": objects}
 
     def _top(self, blob: dict, depth: np.ndarray, pose: Pose) -> dict:
         """Adds the blob's top: "z_top", the robust highest point (95th percentile of its points' heights), and
@@ -172,10 +183,11 @@ class HeadPerception(Perception):
             sel &= np.abs(pts[:, 1] - xy[1]) < side
         return float(np.median(pts[sel, 2])) if sel.sum() >= MIN_AREA else None
 
-    def bin_contents(self, footprint: dict, wall: float = 0.005, max_height: float = 0.12) -> np.ndarray:
-        """What is in the bin now: the 3D points (N, 3), base frame, of a fresh depth image of the head camera that fall
-        inside the bin's footprint, `wall` inside its outer edges (so not on its walls), and below max_height above
-        the bin's rim (higher points are the arm, if it is over the bin). Its floor and whatever stands on it."""
+    def container_contents(self, footprint: dict, wall: float = 0.005, max_height: float = 0.12) -> np.ndarray:
+        """What is in the container now: the 3D points (N, 3), base frame, of a fresh depth image of the head camera
+        that fall inside the container's footprint, `wall` inside its outer edges (so not on its walls), and below
+        max_height above the container's rim (higher points are the arm, if it is over the container). Its floor and
+        whatever stands on it."""
         self.capture()
         depth, Kd = self.raw_depth, self.K_depth
         pose = camera_pose(self.sim, self.CAMERA)
@@ -188,14 +200,14 @@ class HeadPerception(Perception):
                   & (pts[:, 2] < footprint["top"] + max_height))
         return pts[inside]
 
-    def _depth_only_objects(self, pose: Pose, bin_blob: dict | None, objects: list[dict]) -> list[dict]:
+    def _depth_only_objects(self, pose: Pose, container_blob: dict | None, objects: list[dict]) -> list[dict]:
         """Objects the colour image cannot see: the depth camera's field of view is wider, so an object near the
         border of the scene can be in the depth image only. In the depth pixels whose ray falls outside the colour
         image, the points DEPTH_HEIGHT above the table (its height: the median of the points around the overall
         median height, the table being most of the image) and not at the robot's base are grouped into connected
         regions. A group is dropped if it is a piece of an object already found in colour (within DEPTH_SAME_OBJECT),
-        or a piece of the bin's wall (near the bin, at its rim's height). The others are returned as object blobs
-        with "source": "depth", "hue": None, "xyz" (median of the group's points), "z_top", "area", "valid_px"."""
+        or a piece of the container's wall (near the container, at its rim's height). The others are returned as object
+        blobs with "source": "depth", "hue": None, "xyz" (median of the group's points), "z_top", "area", "valid_px"."""
         depth, Kd, Kc = self.raw_depth, self.K_depth, self.K_color
         h, w = depth.shape
         v, u = np.mgrid[0:h, 0:w]
@@ -213,7 +225,7 @@ class HeadPerception(Perception):
                       & (np.hypot(pts[..., 0], pts[..., 1]) > self.DEPTH_BASE_CLEAR))
         labels, n = ndimage.label(ndimage.binary_opening(candidates, iterations=2))
         known = [o["xyz"][:2] for o in objects if o.get("xyz") is not None]
-        fp = None if bin_blob is None else bin_blob.get("footprint")
+        fp = None if container_blob is None else container_blob.get("footprint")
         found = []
         for k in range(1, n + 1):
             m = labels == k
@@ -223,8 +235,8 @@ class HeadPerception(Perception):
             xy, top = np.median(p[:, :2], axis=0), float(np.percentile(p[:, 2], 95))
             if any(np.hypot(*(xy - q)) < self.DEPTH_SAME_OBJECT for q in known):
                 continue
-            if fp is not None and (np.hypot(*(xy - fp["centre"])) < self.DEPTH_BIN_WALL_DIST
-                                   and abs(top - fp["top"]) < self.DEPTH_BIN_RIM_TOL):
+            if fp is not None and (np.hypot(*(xy - fp["centre"])) < self.DEPTH_CONTAINER_WALL_DIST
+                                   and abs(top - fp["top"]) < self.DEPTH_CONTAINER_RIM_TOL):
                 continue
             found.append({"source": "depth", "hue": None, "rgb": None, "area": int(m.sum()), "valid_px": int(m.sum()),
                           "xyz": np.array([xy[0], xy[1], float(np.median(p[:, 2]))]), "z_top": top,
@@ -232,21 +244,21 @@ class HeadPerception(Perception):
             known.append(xy)
         return found
 
-    def _merge_into_bin(self, bin_blob: dict, others: list[dict]) -> tuple[dict, list[dict]]:
-        """Moves into the bin the blobs of its hue that are pieces of it, cut off by the robot, a shadow or the image
-        border: those within BIN_MAX_GAP_PX of it in the image, or (when both have a 3D position) within
-        BIN_MAX_DIST_M of it. Returns (bin blob, remaining blobs)."""
-        gap = ndimage.distance_transform_edt(~bin_blob["mask"])
-        mask, keep = bin_blob["mask"].copy(), []
+    def _merge_into_container(self, container_blob: dict, others: list[dict]) -> tuple[dict, list[dict]]:
+        """Moves into the container the blobs of its hue that are pieces of it, cut off by the robot, a shadow or the
+        image border: those within CONTAINER_MAX_GAP_PX of it in the image, or (when both have a 3D position) within
+        CONTAINER_MAX_DIST_M of it. Returns (container blob, remaining blobs)."""
+        gap = ndimage.distance_transform_edt(~container_blob["mask"])
+        mask, keep = container_blob["mask"].copy(), []
         for b in others:
-            p, q = b.get("xyz_cam"), bin_blob.get("xyz_cam")
-            near_px = gap[b["mask"]].min() < self.BIN_MAX_GAP_PX
-            near_m = p is not None and q is not None and np.linalg.norm(p - q) < self.BIN_MAX_DIST_M
-            if hue_distance(b["hue"], bin_blob["hue"]) < self.BIN_MAX_HUE_DIFF and (near_px or near_m):
+            p, q = b.get("xyz_cam"), container_blob.get("xyz_cam")
+            near_px = gap[b["mask"]].min() < self.CONTAINER_MAX_GAP_PX
+            near_m = p is not None and q is not None and np.linalg.norm(p - q) < self.CONTAINER_MAX_DIST_M
+            if hue_distance(b["hue"], container_blob["hue"]) < self.CONTAINER_MAX_HUE_DIFF and (near_px or near_m):
                 mask |= b["mask"]
             else:
                 keep.append(b)
-        return blob_from_mask(mask, bin_blob), keep
+        return blob_from_mask(mask, container_blob), keep
 
     def _split_by_depth(self, blob: dict, depth: np.ndarray, pose: Pose) -> list[dict]:
         """Splits a blob that covers several objects of the same colour, one in front of the other in the image.
@@ -278,7 +290,7 @@ class HeadPerception(Perception):
         return [blob_from_mask(owner == g, blob) for g in big]
 
 
-class WristPerception(Perception):
+class WristCamera(Camera):
     """The camera on the wrist, moving with the arm: from above an object, finds where to grasp it."""
 
     CAMERA = "wrist"
@@ -289,16 +301,17 @@ class WristPerception(Perception):
     TABLE_RING_PX = (10, 30)     # px, the ring around the target's blob where the table's height is measured
     ROUND_RATIO = 1.15           # top surfaces whose bounding rectangles vary less than this with the angle are round
     BORDER_PX = 2                # px: a blob this close to the image's border is cut by it (whole=True)
-    RING_RESIDUAL = 0.2          # a top whose points lie on a circle (residual / radius below this) is a ring: a cup's rim
+    RING_RESIDUAL = 0.2          # a top whose points lie on a circle (residual / radius below this) is a ring: a cup's
+                                 # rim
 
     def localize_grasp_point(self, target: dict, whole: bool = False) -> dict | None:
-        """Finds `target` (an object blob of HeadPerception: its "hue" and "xyz" are used) in the wrist camera's
+        """Finds `target` (an object blob of HeadCamera: its "hue" and "xyz" are used) in the wrist camera's
         images and returns the centre of its top surface, e.g. a bottle's cap, or None if it is not seen:
             position   [x, y, z] of the centre of the top surface, base frame (m)
             top_px     pixels of the top surface
             table_z    height (m) of the surface the object stands on, measured around it (None if not seen)
             yaw        direction (rad) of the top's longer side, for a rectangular top (a block): a gripper with
-                       down_rotation(yaw) has its fingers parallel to the top's sides and closes across the
+                       top_down_orientation(yaw) has its fingers parallel to the top's sides and closes across the
                        shorter one; None for a round top (bottle cap, cup rim, ball), where any direction fits
             size       (longer, shorter) side of the top's rectangle (m)
             blob       the target's blob in the wrist image
@@ -311,7 +324,7 @@ class WristPerception(Perception):
         whole: if True, None also when the target's blob touches the image's border (only part of its top is seen:
         its centre and orientation would be wrong), e.g. on the belt, where a wrong correction costs the object."""
         # get the current wrist camera's images
-        print("Localizing the grasp point")
+        logger.debug("Localizing the grasp point")
         color, depth, pose = self.capture()
 
         # the target's blob: same hue as seen by the head camera, close to where the head camera put it
@@ -332,7 +345,7 @@ class WristPerception(Perception):
         ys, xs = np.nonzero(blob["mask"])
         if whole and (ys.min() <= self.BORDER_PX or xs.min() <= self.BORDER_PX or ys.max() >= h - 1 - self.BORDER_PX
                       or xs.max() >= w - 1 - self.BORDER_PX):
-            print("   the target is cut by the image's border: its top would be measured wrong")
+            logger.debug("the target is cut by the image's border: its top would be measured wrong")
             return None
 
         # top surface: minimum depth seen from above, i.e. the highest points
@@ -361,8 +374,9 @@ class WristPerception(Perception):
 
     def _surface_height(self, blob: dict, color: np.ndarray, depth: np.ndarray, pose: Pose) -> float | None:
         """Height (m) of the surface around `blob`: the median height of the points in a ring TABLE_RING_PX pixels
-        around it that belong to no saturated blob (not an object, not the bin). It is the table, or the belt, where
-        the object stands, measured right there: the bin's own height is no estimate of it (a box's walls are high)."""
+        around it that belong to no saturated blob (not an object, not the container). It is the table, or the belt,
+        where the object stands, measured right there: the container's own height is no estimate of it (a box's walls
+        are high)."""
         near = ndimage.binary_dilation(blob["mask"], iterations=self.TABLE_RING_PX[1])
         inner = ndimage.binary_dilation(blob["mask"], iterations=self.TABLE_RING_PX[0])
         ring = near & ~inner & ~hsv_mask(color) & (depth > 0)

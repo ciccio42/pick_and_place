@@ -11,6 +11,7 @@ XML = """<mujoco><visual><global offwidth="848" offheight="480"/></visual><world
 
 
 def main():
+    """Prints the versions and checks the physics and the off-screen colour and depth rendering."""
     print(f"system     {platform.system()} {platform.machine()}, Python {platform.python_version()}, {os.cpu_count()} CPUs")
     assert platform.system() == "Linux", "Linux is needed (a virtual machine is fine)"
     assert sys.version_info >= (3, 12), "Python 3.12 or later is needed"

@@ -30,6 +30,30 @@ link). The dynamics and the depth noise are those of this test, not of the real 
 # Solution
 Before running follow the [Installation Instruction](docs/installation.md)
 
+## Code structure
+
+```
+solution.py         run(sim): picks the scene's objects and places them into the container
+main.py             runs solution.run on the example scenes (options below)
+control/
+  controllers.py    task-level controllers: Controller (shared phases), StaticController (levels 1, 2),
+                    ConveyorController (level 3: tracking, interception)
+  arm_controller.py ArmController: pick-and-place motion primitives (move_towards, pre_grasp, grasp_object,
+                    lift_up, place), straight-line Cartesian motions
+  kinematics.py     inverse kinematics of the arm (mujoco.minimize, analytic Jacobian)
+  kinematics_utils.py  joint names, TCP, orientations, joint-space trajectories, gripper
+perception/
+  cameras.py        HeadCamera (container and objects), WristCamera (eye-in-hand: grasp point)
+  vision_utils.py   camera geometry, depth-to-colour alignment, HSV segmentation, blobs, debug images
+visualization/
+  viewer.py         MuJoCo passive viewer following the simulation, with the cameras' images
+tools/check_setup.py  checks that this machine can run the simulation
+docs/               design notes and results of each level
+```
+
+The ground truth of the scenes is never used by the solution: the container and the objects are localized with the
+head and wrist cameras only.
+
 ## Running the example scenes
 
 `main.py` runs `solution.run(sim)` on every example scene of the chosen levels, one after the other. Run it from this
@@ -39,17 +63,19 @@ folder, with the virtual environment active:
 source .venv/bin/activate
 python main.py                       # all levels, no window
 python main.py --levels 1            # only level 1
-python main.py --levels 1 2          # levels 1 and 2
+python main.py --levels 3 --scenes 0 3   # scenes 0 and 3 of level 3
 ```
 
 | Option | Default | What it does |
 |---|---|---|
 | `--levels N [N ...]` | `1 2 3` | levels to run |
+| `--scenes I [I ...]` | all | indices of the scenes to run in each level |
 | `--render offline\|online` | `offline` | `offline`: no window, camera images rendered off screen with EGL. `online`: opens the MuJoCo viewer on each scene, which follows the simulation (needs a display) |
 | `--cameras [head] [wrist]` | none | with `--render online`: draws the cameras' colour images in the viewer, bottom-left. `--cameras` alone: both; `--cameras wrist`: only the wrist's. Each image slows the window down |
 | `--speed X` | `1.0` | with `--render online`: simulated seconds per real second, e.g. `2` for twice real time, `0` for as fast as possible |
-| `--save-images DIR` | none | saves the camera images the solution uses in `DIR/<scene id>/`: `head_0_color.png` / `head_0_depth.png` (head camera at the localization, depth aligned to colour), `head_blobs_color.png` (bin in blue, objects in magenta), `wrist_<n>_color.png` / `wrist_<n>_depth.png` (every wrist camera reading). Saving does not change what the solution sees |
+| `--save-images DIR` | none | saves the camera images with detections in `DIR/<scene id>/`: `<camera>_<n>_color.png`, `<camera>_<n>_depth.png` (depth aligned to colour) and `<camera>_<n>_blobs.png` / `wrist_<n>_top.png` (detections drawn). Saving does not change what the solution sees |
 | `--step` | off | debug: waits for Enter in the terminal before every motion of the arm and of the gripper; type `c` and Enter to continue without pauses. Simulated time does not advance while waiting. Best with `--render online` |
+| `--verbose` | off | logs every motion and measurement (DEBUG level); by default only the main events (INFO) |
 
 Examples:
 
@@ -57,7 +83,7 @@ Examples:
 python main.py --levels 1 --render online             # watch level 1 in real time
 python main.py --levels 1 --render online --speed 0   # watch it as fast as possible
 python main.py --levels 1 --save-images tmp/images    # also save the camera images (tmp/ is not committed)
-python main.py --levels 1 --render online --cameras "head"
+python main.py --levels 3 --render online --cameras head
 python main.py --levels 1 --render online --step      # one motion per Enter
 ```
 

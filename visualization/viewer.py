@@ -1,3 +1,4 @@
+"""Visualization: the MuJoCo passive viewer that follows the simulation, with the cameras' images drawn over it."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ def attach_viewer(sim: Sim, speed: float, cameras: Sequence[str] = (), camera_fp
     last_images = [-np.inf]
 
     def show_cameras() -> None:
+        """Draws the selected cameras' colour images side by side from the bottom-left corner of the window."""
         overlays, x = [], 0
         for cam in cameras:
             img = np.ascontiguousarray(sim.color(cam)[::camera_scale, ::camera_scale])
@@ -46,6 +48,8 @@ def attach_viewer(sim: Sim, speed: float, cameras: Sequence[str] = (), camera_fp
         viewer.set_images(overlays)
 
     def step_and_show(n: int = 1) -> None:
+        """sim.step replacement: steps the simulation, refreshes the window and the camera images, and paces the
+        simulation at `speed` times real time."""
         step(n)
         if not viewer.is_running():         # window closed: keep simulating without it
             return

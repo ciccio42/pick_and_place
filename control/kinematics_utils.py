@@ -1,6 +1,6 @@
 """Stateless helpers for the arm: constants, the gripper's geometry and the commands sent to the position actuators
 through sim.data.ctrl and sim.step. The inverse kinematics that uses them is the Kinematics class in
-utils/kinematics.py.
+control/kinematics.py.
 
 Frames: positions in the base frame (= MuJoCo world here, x forward, y left, z up, m). The gripper's approach axis is
 link6's +z; the fingers close along link6's y; "yaw" is the direction of link6's x in the horizontal plane."""
@@ -23,7 +23,7 @@ STEP_DT = 0.002                                       # s, one sim.step
 
 # ---------------------------------------------------------------- gripper geometry
 
-def down_rotation(yaw: float) -> np.ndarray:
+def top_down_orientation(yaw: float) -> np.ndarray:
     """Rotation of a gripper pointing down (link6 z = world -z) whose x axis points at `yaw` in the horizontal plane.
     (At HOME the gripper is not down: it is tilted by about 43 degrees.)"""
     c, s = np.cos(yaw), np.sin(yaw)

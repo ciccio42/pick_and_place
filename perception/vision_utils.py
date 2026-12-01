@@ -1,5 +1,5 @@
 """Stateless helpers for the perception: camera geometry, the HSV colour filter, blobs and debug images.
-The pipeline that uses them is the Perception class in utils/perception.py."""
+The pipeline that uses them is in perception/cameras.py."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -197,11 +197,11 @@ def save_debug_images(folder: str, prefix: str, color: np.ndarray | None = None,
 
 
 def draw_blobs(color: np.ndarray, result: dict) -> np.ndarray:
-    """Debug picture: the bin tinted blue, the objects tinted magenta, a white cross on each centroid."""
+    """Debug picture: the container tinted blue, the objects tinted magenta, a white cross on each centroid."""
     img = color.astype(np.float32)
     tinted = [(o, (255, 0, 255)) for o in result["objects"]]
-    if result["bin"] is not None:
-        tinted.insert(0, (result["bin"], (0, 120, 255)))
+    if result["container"] is not None:
+        tinted.insert(0, (result["container"], (0, 120, 255)))
     for b, tint in tinted:
         img[b["mask"]] = 0.5 * img[b["mask"]] + 0.5 * np.array(tint)
         u, v = (int(round(c)) for c in b["centroid"])
