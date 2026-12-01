@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 
 import mujoco
+
+# the solution's packages (control/, perception/) sit next to this file: importable also when solution.py is loaded
+# from another working directory
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from control.controllers import ConveyorController, StaticController
 from env import OutOfTime, Sim

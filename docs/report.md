@@ -1,9 +1,7 @@
 # Pick and place with the AgileX PiPER: report
 
 **Where I stopped:** all three levels are solved by the same `run(sim)`, and `./run.sh` installs and runs them. The
-solution uses only the two cameras, the robot's joint state and the cell's documented geometry. The ground truth is
-read only by the evaluation scripts in `eval/`, to count the results.
-
+solution uses only the two cameras, the robot's joint state and the cell's documented geometry.
 ## Approach
 
 **Structure.** The code is split into three packages:
