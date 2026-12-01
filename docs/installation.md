@@ -13,3 +13,8 @@ pip install -r requirements.txt
 # Check setup
 python tools/check_setup.py
 ```
+
+Or, in one command (creates `.venv` if missing, installs the requirements, runs `main.py` with the given options):
+```bash
+./run.sh --levels 1 2 3
+```

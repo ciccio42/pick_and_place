@@ -28,7 +28,18 @@ link). The dynamics and the depth noise are those of this test, not of the real 
 
 
 # Solution
-Before running follow the [Installation Instruction](docs/installation.md)
+
+## Install and run
+
+One command installs the solution in a virtual environment (`.venv`) and runs it on the example scenes:
+
+```bash
+./run.sh                               # all levels, all example scenes
+./run.sh --levels 1 --scenes 0 3       # any option of main.py (below)
+```
+
+It needs the system packages of the machine prepared with part 1 (`python3-venv`, `libegl1`, `libgl1`); the
+step-by-step installation is in [docs/installation.md](docs/installation.md).
 
 ## Code structure
 

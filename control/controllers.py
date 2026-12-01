@@ -68,7 +68,7 @@ class Controller():
         blobs); each blob's "xyz" is its position in the base frame (see HeadCamera.localize_objects)."""
         result = self.head_camera.localize_objects()
         b = result["container"]
-        logger.info(f"container at {None if b is None else b['xyz'].round(3)};\n {len(result['objects'])} objects:")
+        logger.info(f"container at {None if b is None else b['xyz'].round(3)}; {len(result['objects'])} objects:")
         for o in result["objects"]:
             seen = "depth only" if o.get("source") == "depth" else f"hue {o['hue']:.2f}"
             logger.info(f"at {None if o['xyz'] is None else o['xyz'].round(3)}, {seen}, {o['area']} px")

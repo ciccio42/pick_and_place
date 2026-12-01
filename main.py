@@ -8,6 +8,8 @@ import argparse
 import logging
 import os
 
+logger = logging.getLogger("main")
+
 
 def parse_args() -> argparse.Namespace:
     """Command-line options (see README.md)."""
@@ -38,7 +40,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Runs the selected scenes one after the other, each in a new simulation."""
     args = parse_args()
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)-7s %(message)s")
+    # the solution's loggers at INFO (DEBUG with --verbose); the external libraries' only from WARNING
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)-7s %(message)s")
+    for name in ("main", "solution", "control", "perception"):
+        logging.getLogger(name).setLevel(logging.DEBUG if args.verbose else logging.INFO)
     # env/__init__.py sets MUJOCO_GL=egl only if it is not set yet: a window needs GLFW, so it is set before env and
     # the modules that import it are imported
     os.environ["MUJOCO_GL"] = "glfw" if args.render == "online" else "egl"
@@ -53,7 +58,7 @@ def main() -> None:
         scenes = load_scenes(level)
         for index in args.scenes if args.scenes is not None else range(len(scenes)):
             scene = scenes[index]
-            logging.info(f"scene {scene['id']} (level {level})")
+            logger.info(f"scene {scene['id']} (level {level})")
             sim = Sim(scene)
             # the controller that solution.run creates saves its camera images here (None: nothing saved)
             Controller.DEBUG_DIR = None if args.save_images is None else os.path.join(args.save_images, scene["id"])
