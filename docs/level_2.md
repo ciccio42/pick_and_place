@@ -41,23 +41,29 @@ The descent into the box and the release: see the next section.
 
 ## Release parametrized on the box
 
-The release adapts to the box measured by the head camera in each scene (its rim height and inner side):
+The release adapts to the box measured by the head camera in each scene (rim height, inner side) and to what is
+already in it:
 
-- **Release height (TCP):** `max(floor + 0.015 + hanging, rim + 0.01 - 0.06)`. The object's bottom goes 1.5 cm above the
-  floor, but the gripper's body (60 mm above the TCP) stays 1 cm above the rim: only the fingers go into the box.
-- **Release points:** within `inner side / 2 - 40 mm (open fingers) - 10 mm` of the centre: about 20-25 mm for the box,
-  78 mm for the level 1 tray.
+- **Box contents:** measured by the head camera after each grasp (points 2 cm inside the inner walls; an empty box
+  reads at most 3.8 mm above its floor). The lift goes above the highest content too.
+- **Release point:** 3x3 grid within `inner side / 2 - 40 mm (open fingers) - 10 mm` of the centre; the first object
+  goes to the centre, the next ones to the slot with the lowest contents under the object (within 45 mm), then the
+  farthest from the objects already released.
+- **Release height (object's bottom):** `max(contents + 15 mm, rim - RELEASE_BELOW_RIM)`, never above the rim; the
+  gripper's body (60 mm above the TCP) always stays 1 cm above the rim.
 - **Descent into the box:** gripper as vertical as reachable.
 
-| Level 2, 36 releases | Before | After |
-|---|---|---|
-| Objects in the box | 33/36 | **36/36** |
-| Upright (or balls) | 30 | 33 |
-| Gripper body - box contacts | 1 | **0** |
-| Fingers - box contacts | 6 | 4 |
-| Held object - box contacts | 9 | 7 |
-| Contacts with objects already in the box | 24 | 25 |
+`RELEASE_BELOW_RIM` sweep (level 2, 36 releases):
 
-Level 1 with the same rules: 40/40 in the tray.
+| `RELEASE_BELOW_RIM` | In the box | Upright (or balls) | Gripper - placed objects | Held - placed objects | Box contacts |
+|---|---|---|---|---|---|
+| 0.08 | 36/36 | 31 | 5 | 10 | 1 |
+| 0.05 | 36/36 | 33 | 2 | 7 | 0 |
+| 0.03 | 36/36 | 33 | 3 | 7 | 0 |
+| **0.015 (chosen)** | **36/36** | **34** | **2** | **5** | **0** |
+| 0 | 35/36 | 29 | 0 | 5 | 0 |
 
-Still open: the contacts with objects already in the box (it is narrow, and tall objects stick out above the rim).
+Compared with the first release (rim-based only): 33/36 → 36/36 in the box, 30 → 34 upright.
+Level 1 with the same rules: 40/40 in the tray, 39 upright.
+
+Note: in the empty box a low object is released 1.5 cm below the rim and drops ~8-9 cm to the floor.

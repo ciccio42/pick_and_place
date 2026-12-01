@@ -15,6 +15,11 @@ if TYPE_CHECKING:                   # only for the type hints: importing env set
 
 
 class Controller():
+    """Base controller: the parts shared by every level. Perception (head camera for the bin and the objects,
+    wrist camera for the grasp point), the arm, and the second half of a pick and place: lifting the held object
+    (_lift) and putting it into the bin (_place, with _release_point and _release_height). A subclass implements
+    step(): StaticController for objects standing on the table (levels 1, 2), BeltController for objects moving
+    on the conveyor (level 3)."""
     BIN_FLOOR = 0.005               # m, the bin's floor above the table (env/world.py: WALL)
     RELEASE_DROP = 0.015            # m, held object's bottom above the bin's floor when released (a small drop)
     BIN_WALL = 0.005                # m, the bin's walls (env/world.py: WALL): its inner side is the footprint's - 2 walls
@@ -42,9 +47,12 @@ class Controller():
         self.bin_points = None                      # what is in the bin, measured by the head camera before a place
 
         # perception: the head camera for the objects and the bin, the wrist camera for the grasp point
-        self.head_perception = HeadPerception(sim, debug_dir=debug_dir)
-        self.wrist_perception = WristPerception(sim, debug_dir=debug_dir)
-        self.controller = ArmController(sim, Kinematics(sim.model))
+        self.head_perception = HeadPerception(sim, 
+                                              debug_dir=debug_dir)
+        self.wrist_perception = WristPerception(sim, 
+                                                debug_dir=debug_dir)
+        self.controller = ArmController(sim, 
+                                        Kinematics(sim.model))
 
     def localize(self) -> tuple[dict | None, list[dict]]:
         """Finds the bin and the objects in the head camera's images. Returns (bin blob, list of object blobs);
@@ -58,23 +66,8 @@ class Controller():
         return result["bin"], result["objects"]
 
     def step(self) -> bool:
-        """Handles one object per call, blocking: every motion advances the time until it is over.
-        The first call localizes the bin and the objects. Returns False when there is nothing left to do."""
-        if self.step_count == 0:
-            # first step: localize the bin and the objects
-            self.bin, self.objects = self.localize()
-            # nearest to the bin first: the later, farther objects are carried over the ground the earlier ones
-            # have left free. Objects without a 3D position cannot be reached.
-            if self.bin is not None and self.bin["xyz"] is not None:
-                self.objects = sorted((o for o in self.objects if o["xyz"] is not None),
-                                      key=lambda o: np.hypot(*(o["xyz"][:2] - self.bin["xyz"][:2])))
-        self.step_count += 1
-
-        if self.done or self.bin is None or self.bin["xyz"] is None or not self.objects:
-            self.done = True
-            return False
-        self.pick_and_place(self.objects.pop(0))
-        return not self.done            # False also when pick_and_place ended the scene (a missed grasp)
+        """One control step; returns False when there is nothing left to do. Implemented by the subclasses."""
+        raise NotImplementedError
 
     def _release_point(self) -> np.ndarray:
         """Where to release the next object: a 3 x 3 grid of points inside the bin's footprint (the rectangle the bin
@@ -146,6 +139,62 @@ class Controller():
             self.bin_points[np.hypot(*(self.bin_points[:, :2] - xy).T) < self.UNDER_OBJECT]
         return float(np.percentile(p[:, 2], 98)) if len(p) >= 20 else default
 
+    def _lift(self, support_z: float, grasp_R: np.ndarray, clear_z: float | None = None) -> float | None:
+        """Phase 3 - Lift up, straight up, the object just grasped: it hangs (grasp height - support_z, the surface
+        it stood on) below the TCP, and its bottom must clear the tallest objects and what is already in the bin
+        (where the arm cannot reach that high, lift_up goes as high as it can). Returns how far the object hangs
+        below the TCP, or None if the lift failed (out of reach, or the object slipped out).
+        clear_z: the height the object's bottom must clear (default: support_z + MAX_OBJECT_HEIGHT, i.e. the other
+        objects on the table), plus LIFT_CLEARANCE."""
+        arm = self.controller
+        tcp, _ = arm.tcp()
+        hanging = tcp[2] - support_z
+        clear_z = support_z + self.MAX_OBJECT_HEIGHT if clear_z is None else clear_z
+        lift_z = clear_z + self.LIFT_CLEARANCE + hanging
+        self._measure_bin()             # what is in the bin now: a pile may stand higher than the tallest object
+        lift_z = max(lift_z, self._bin_top_near(None, default=-np.inf) + self.LIFT_CLEARANCE + hanging)
+        if not arm.lift_up([tcp[0], tcp[1], lift_z], grasp_R):
+            print("   lift failed (out of reach or object dropped)")
+            return None
+        print(f"   lifted to z {arm.tcp()[0][2]:.3f} m (object's bottom at about {arm.tcp()[0][2] - hanging:.3f} m)")
+        return hanging
+
+    def _place(self, table_z: float, hanging: float, grasp_R: np.ndarray) -> bool:
+        """Phase 4 - Place: over a free point of the bin, the object's bottom just above the bin's floor (table_z:
+        the table the bin stands on). Returns False if the bin is out of reach (the object is still held)."""
+        release_xy = self._release_point()
+        release_z = self._release_height(release_xy, table_z, hanging)
+        if not self.controller.place([release_xy[0], release_xy[1], release_z], grasp_R):
+            print("   place failed (bin out of reach)")
+            return False
+        self.placed_xy.append(release_xy)
+        return True
+
+
+class StaticController(Controller):
+    """Levels 1 and 2: the objects stand still on the table. Blocking, one object per step: the head camera
+    localizes the bin and the objects once, at the first step; every step then picks and places one object, the
+    nearest to the bin first."""
+
+    def step(self) -> bool:
+        """Handles one object per call, blocking: every motion advances the time until it is over.
+        The first call localizes the bin and the objects. Returns False when there is nothing left to do."""
+        if self.step_count == 0:
+            # first step: localize the bin and the objects
+            self.bin, self.objects = self.localize()
+            # nearest to the bin first: the later, farther objects are carried over the ground the earlier ones
+            # have left free. Objects without a 3D position cannot be reached.
+            if self.bin is not None and self.bin["xyz"] is not None:
+                self.objects = sorted((o for o in self.objects if o["xyz"] is not None),
+                                      key=lambda o: np.hypot(*(o["xyz"][:2] - self.bin["xyz"][:2])))
+        self.step_count += 1
+
+        if self.done or self.bin is None or self.bin["xyz"] is None or not self.objects:
+            self.done = True
+            return False
+        self.pick_and_place(self.objects.pop(0))
+        return not self.done            # False also when pick_and_place ended the scene (a missed grasp)
+
     def pick_and_place(self, obj: dict) -> bool:
         """The four phases for one object, blocking. Returns True if the object was released over the bin."""
         x, y, z = obj["xyz"]
@@ -178,28 +227,244 @@ class Controller():
             self.done = True
             return False
         
-        # Phase 3 - Lift up, straight up: the object hangs (grasp height - table) below the TCP, and its bottom must
-        # clear the tallest objects (where the arm cannot reach that high, lift_up goes as high as it can)
-        tcp, _ = arm.tcp()
-        hanging = tcp[2] - table_z
-        lift_z = table_z + self.MAX_OBJECT_HEIGHT + self.LIFT_CLEARANCE + hanging
-        self._measure_bin()             # what is in the bin now: a pile may stand higher than the tallest object
-        lift_z = max(lift_z, self._bin_top_near(None, default=-np.inf) + self.LIFT_CLEARANCE + hanging)
-        if not arm.lift_up([tcp[0], tcp[1], lift_z], grasp_R):
-            # out of reach, or the object slipped out: as for a missed grasp, end the scene
-            print("   lift failed (out of reach or object dropped): ending the scene")
+        # Phase 3 - Lift up; if it fails (out of reach, object dropped), end the scene as for a missed grasp
+        hanging = self._lift(table_z, grasp_R)
+        if hanging is None:
             self.done = True
             return False
-        print(f"   lifted to z {arm.tcp()[0][2]:.3f} m (object's bottom at about {arm.tcp()[0][2] - hanging:.3f} m)")
-        
-        # Phase 4 - Place: over a free point of the bin, the object's bottom just above the bin's floor
-        release_xy = self._release_point()
-        release_z = self._release_height(release_xy, table_z, hanging)
-        if not arm.place([release_xy[0], release_xy[1], release_z], grasp_R):
-            print("   place failed (bin out of reach): ending the scene")
+
+        # Phase 4 - Place; if the bin is out of reach, end the scene
+        if not self._place(table_z, hanging, grasp_R):
             self.done = True
             return False
-        self.placed_xy.append(release_xy)
         return True
-        
-    
+
+
+class BeltController(Controller):
+    """Level 3: the objects arrive on the conveyor, which moves them towards -y. Dynamic: every step starts with
+    the head camera's perception (_perceive), which updates the tracks of the objects on the belt (where each one
+    was, and when) and from them the belt's speed and height. Then the step either
+        - waits a short time (WAIT), the gripper ready over the pick line, if no object can be intercepted yet; or
+        - intercepts the next object (_intercept): it predicts when the object crosses a pick line (a line across
+          the belt), brings the open gripper there beforehand, at the object's grasp height, its fingers on the two
+          sides of the object's path, and closes them when the object is between them; then lifts it and places it
+          into the bin as in the static levels (Controller._lift, Controller._place).
+    The perception goes on while the gripper waits on the line, so the predicted crossing time is refined until
+    the fingers close."""
+
+    PICK_LINES = (0.0, -0.10, -0.20, -0.30)  # m, y of the lines across the belt where objects are intercepted: the
+                                    # earliest that can be reached is used (downstream ones are closer to the bin)
+    STRAIGHT_SPEED = 0.2            # m/s, the arm's straight motions (faster than for the static levels)
+    VIEW_Y = (-0.12, 0.36)          # m, stretch of the belt (y) where the head camera measures the objects well
+    WAIT = 0.2                      # s, simulated time of a step that only waits
+    APPROACH_TIME = 4.0             # s, to bring the gripper from where it waits down to the grasp pose
+    CLOSE_LEAD = 0.1                # s, the fingers start closing this long before the object reaches the line
+    GRASP_WAIT = 0.3                # s, the fingers settle on the object before the lift (the belt drags it)
+    MATCH_DIST = 0.04               # m, an observation belongs to a track if this close to where the track predicts it
+    MAX_HUE_DIFF = 0.05             # and of the same colour
+    SPEED_SPAN = 0.5                # s, a track's observations must span this long to measure a speed from them
+    IDLE_TIMEOUT = 30.0             # s without any object on the belt: the scene is over
+    BELT_RING = (0.04, 0.065, 0.02) # m, the belt's height is measured beside an object: from, to (along x), within (y)
+    FINGERTIP_ABOVE_BELT = 0.005    # m, the fingertips stay this far above the belt
+    READY_CLEARANCE = 0.03          # m, the waiting fingertips are this far above the tallest objects
+
+    def __init__(self, sim: Sim, debug_dir: str | None = None) -> None:
+        super().__init__(sim, debug_dir)
+        self.controller.STRAIGHT_SPEED = self.STRAIGHT_SPEED
+        self.bin: dict | None = None
+        self.tracks: list[dict] = []        # {"hue", "obs": [(t, x, y, z_top)], "state": "on belt"|"picked"|"missed"}
+        self.speed: float | None = None     # m/s, the belt's, towards -y
+        self.belt_heights: list[float] = []
+        self.last_seen = 0.0                # s, the last time an object was seen on the belt
+
+    # ------------------------------------------------------------ perception and tracking
+    def _perceive(self) -> None:
+        """Head camera: the bin (the first time it is seen whole), the objects on the belt (in VIEW_Y, not in the
+        bin), the belt's height beside them; every observation goes to its track, or starts a new one."""
+        hp = self.head_perception
+        t = self.sim.time
+        result = hp.localize_objects()
+        b = result["bin"]
+        if b is not None and b.get("footprint") is not None and (self.bin is None or self.bin.get("footprint") is None):
+            self.bin = b
+        for o in result["objects"]:
+            if o.get("source") == "depth" or o.get("xy_top") is None:
+                continue        # depth-only groups on the belt are the belt itself, raised over the table
+            x, y = o["xy_top"]
+            if not self.VIEW_Y[0] <= y <= self.VIEW_Y[1] or self._in_bin(o["xy_top"]):
+                continue
+            belt = hp.surface_height(o["xy_top"], *self.BELT_RING[:2], side=self.BELT_RING[2])
+            if belt is not None:
+                self.belt_heights.append(belt)
+            self._add_observation(o.get("hue"), (t, x, y, o["z_top"]))
+            self.last_seen = t
+        self._update_speed()
+
+    def _in_bin(self, xy: np.ndarray, margin: float = 0.03) -> bool:
+        fp = None if self.bin is None else self.bin.get("footprint")
+        if fp is None:
+            return False
+        c, s = np.cos(fp["yaw"]), np.sin(fp["yaw"])
+        d = np.asarray(xy) - fp["centre"]
+        local = np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1]])
+        return bool(np.all(np.abs(local) < np.asarray(fp["size"]) / 2 + margin))
+
+    def _add_observation(self, hue: float | None, ob: tuple[float, float, float, float]) -> None:
+        """Adds ob = (t, x, y, z_top) to the track that predicts it best (same colour, within MATCH_DIST; until the
+        speed is known, anywhere up to 15 cm downstream), or starts a new track."""
+        t, x, y, _ = ob
+        best, best_d = None, np.inf
+        for tr in self.tracks:
+            if tr["state"] != "on belt":
+                continue
+            if hue is not None and tr["hue"] is not None and abs((hue - tr["hue"] + 0.5) % 1 - 0.5) > self.MAX_HUE_DIFF:
+                continue
+            tx, ty = self._position(tr, t)
+            dy = ty - y                                  # how far downstream of the prediction
+            slack = 0.15 if self.speed is None else 0.0
+            if abs(x - tx) < self.MATCH_DIST and -self.MATCH_DIST < dy < self.MATCH_DIST + slack:
+                d = np.hypot(x - tx, dy)
+                if d < best_d:
+                    best, best_d = tr, d
+        if best is None:
+            self.tracks.append({"hue": hue, "obs": [ob], "state": "on belt"})
+        else:
+            best["obs"].append(ob)
+
+    def _update_speed(self) -> None:
+        """The belt's speed: the median of the tracks' own speeds (least-squares slope of y over t), from the tracks
+        observed for at least SPEED_SPAN. Tracks that do not move (an object on the table, or in the bin) are
+        dropped."""
+        speeds = []
+        for tr in self.tracks:
+            o = np.array(tr["obs"])
+            if tr["state"] != "on belt" or o[-1, 0] - o[0, 0] < self.SPEED_SPAN:
+                continue
+            v = -np.polyfit(o[:, 0], o[:, 2], 1)[0]
+            if v < 0.005:
+                tr["state"] = "still"
+            else:
+                speeds.append(v)
+        if speeds:
+            self.speed = float(np.median(speeds))
+
+    def _position(self, tr: dict, t: float) -> tuple[float, float]:
+        """Where the track's object is at time t: (x, y). x is the median of the observations; y moves at the
+        belt's speed from the average of the observations brought to time t (or the last observation's y)."""
+        o = np.array(tr["obs"])
+        x = float(np.median(o[:, 1]))
+        if self.speed is None:
+            return x, float(o[-1, 2])
+        return x, float(np.mean(o[:, 2] - self.speed * (t - o[:, 0])))
+
+    def _belt_z(self) -> float | None:
+        """The belt's height: an upper percentile of the measurements (the lower ones see past an object's edge)."""
+        return float(np.percentile(self.belt_heights, 75)) if self.belt_heights else None
+
+    def _crossing_time(self, tr: dict, line: float) -> float:
+        """When the track's object reaches y = line."""
+        now = self.sim.time
+        return now + (self._position(tr, now)[1] - line) / self.speed
+
+    # ------------------------------------------------------------ control
+    def step(self) -> bool:
+        """Perceives; intercepts the next object if there is time to get to it, otherwise waits WAIT s.
+        Returns False when no object has been seen on the belt for IDLE_TIMEOUT s."""
+        self.step_count += 1
+        self._perceive()
+        now = self.sim.time
+        target = self._next_target(now)
+        if target is not None:
+            self._intercept(*target)
+            return not self.done
+        if now - self.last_seen > self.IDLE_TIMEOUT:
+            print("no object on the belt any more: done")
+            for tr in self.tracks:
+                o = np.array(tr["obs"])
+                print(f"   track {tr['state']}: {len(o)} obs, t {o[0, 0]:.1f}-{o[-1, 0]:.1f} s, "
+                      f"y {o[0, 2]:.2f} -> {o[-1, 2]:.2f}, x {np.median(o[:, 1]):.3f}")
+            self.done = True
+            return False
+        self._wait_ready()
+        return True
+
+    def _next_target(self, now: float) -> tuple[dict, float] | None:
+        """The object to intercept next and the pick line: the earliest crossing of a pick line that is at least
+        APPROACH_TIME away. Tracks that can no longer be reached on any line are marked "missed"."""
+        if self.speed is None or self.bin is None or self._belt_z() is None:
+            return None
+        best = None
+        for tr in self.tracks:
+            if tr["state"] != "on belt" or len(tr["obs"]) < 2:
+                continue
+            times = [(self._crossing_time(tr, line), line) for line in self.PICK_LINES]
+            ok = [(t, line) for t, line in times if t - now >= self.APPROACH_TIME]
+            if not ok:
+                if max(t for t, _ in times) < now:
+                    tr["state"] = "missed"
+                    print(f"   object at x {self._position(tr, now)[0]:.3f} passed every pick line: missed")
+                continue
+            t, line = min(ok)
+            if best is None or t < best[0]:
+                best = (t, tr, line)
+        return None if best is None else (best[1], best[2])
+
+    def _ready_pose(self, x: float, line: float) -> np.ndarray:
+        """Where the gripper waits: over the pick line, the fingertips over the tallest objects."""
+        arm = self.controller
+        return np.array([x, line, self._belt_z() + self.MAX_OBJECT_HEIGHT + self.READY_CLEARANCE
+                         + arm.FINGERTIP_BELOW_TCP])
+
+    def _wait_ready(self) -> None:
+        """Waits WAIT s, the open gripper over the first pick line (once the belt's position is known)."""
+        arm = self.controller
+        moving = [tr for tr in self.tracks if tr["state"] == "on belt"]
+        if moving and self._belt_z() is not None and not getattr(self, "_at_ready", False):
+            x = float(np.median([self._position(tr, self.sim.time)[0] for tr in moving]))
+            arm.move_towards(self._ready_pose(x, self.PICK_LINES[0]), self.GRASP_R)
+            self._at_ready = True
+            return
+        self.sim.step(max(1, int(round(self.WAIT / self.sim.model.opt.timestep))))
+
+    # the gripper's x axis along the belt (y): the fingers close across it, along x, on the two sides of the path
+    GRASP_R = down_rotation(np.pi / 2)
+
+    def _intercept(self, tr: dict, line: float) -> None:
+        """Picks the track's object on `line` and places it into the bin."""
+        arm, R = self.controller, self.GRASP_R
+        now = self.sim.time
+        x, _ = self._position(tr, now)
+        z_top = float(np.median(np.array(tr["obs"])[:, 3]))
+        belt_z = self._belt_z()
+        print(f"Intercept: object at x {x:.3f}, top z {z_top:.3f}, on line y {line:.2f} at t "
+              f"{self._crossing_time(tr, line):.1f} s (now {now:.1f} s, belt {1000 * self.speed:.0f} mm/s)")
+        self._at_ready = False
+        arm.open_gripper()
+        if not (arm.reach(self._ready_pose(x, line), R)
+                and arm.pre_grasp(np.array([x, line, z_top]), R, table_z=belt_z + self.FINGERTIP_ABOVE_BELT)):
+            print("   grasp pose out of reach")
+            tr["state"] = "missed"
+            return
+        # wait for the object on the line, still perceiving: the crossing time is refined
+        while True:
+            t_close = self._crossing_time(tr, line) - self.CLOSE_LEAD
+            if self.sim.time >= t_close:
+                break
+            self.sim.step(max(1, int(round(min(self.WAIT, t_close - self.sim.time) / self.sim.model.opt.timestep))))
+            if t_close - self.sim.time > self.WAIT:
+                self._perceive()
+        if not arm.grasp_object(wait=self.GRASP_WAIT):
+            print("   grasp missed")
+            tr["state"] = "missed"
+            tcp, _ = arm.tcp()
+            arm.lift_up([tcp[0], tcp[1], self._ready_pose(x, line)[2]], R)
+            return
+        tr["state"] = "picked"
+        # nothing stands between the belt and the bin: the bottom clears the belt and the bin's rim
+        fp = self.bin.get("footprint")
+        hanging = self._lift(belt_z, R, clear_z=max(belt_z, -np.inf if fp is None else fp["top"]))
+        if hanging is None:
+            return
+        if not self._place(self.bin["xyz"][2], hanging, R):
+            self.done = True
+        print(f"   placed at t {self.sim.time:.1f} s")

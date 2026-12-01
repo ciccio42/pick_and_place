@@ -44,6 +44,7 @@ class Perception():
         color = self.sim.color(self.CAMERA)
         self.raw_depth = self.sim.depth(self.CAMERA)        # its full field of view, wider than the colour image's
         depth = align_depth_to_color(self.raw_depth, self.K_depth, self.K_color, color.shape[:2])
+        self.last_depth, self.last_pose = depth, camera_pose(self.sim, self.CAMERA)   # for later measurements
         if self.debug_dir is not None:
             save_debug_images(self.debug_dir, f"{self.CAMERA}_{self.n_captures}", color, depth)
         self.n_captures += 1
@@ -87,6 +88,7 @@ class HeadPerception(Perception):
     DEPTH_SAME_OBJECT = 0.05     # m: a group this close to an object found in colour is that object's part
     DEPTH_BIN_WALL_DIST = 0.22   # m from the bin's centre, and
     DEPTH_BIN_RIM_TOL = 0.015    # m from its rim height: a group there is a piece of the bin's wall
+    TOP_BAND = 0.01              # m, an object's top surface: its points within this of its highest one (_top)
 
     def localize_objects(self) -> dict:
         """Finds the bin and the objects with an HSV filter: the largest saturated blob is the bin, the others are
@@ -103,6 +105,8 @@ class HeadPerception(Perception):
             bin_blob = self._locate(bin_blob, depth, pose)
         # objects of the same colour that overlap in the image: separate them in 3D
         objects = [self._locate(p, depth, pose) for o in objects for p in self._split_by_depth(o, depth, pose)]
+        for o in objects:
+            self._top(o, depth, pose)
         if bin_blob is not None and bin_blob["valid_px"] >= MIN_AREA:
             # the bin seen from above: minimum-area rectangle of its 3D points (rim and floor). Its centre is within
             # a few mm of the bin's, while the blob's centre pixel is not (perspective, parts hidden by the arm).
@@ -118,6 +122,31 @@ class HeadPerception(Perception):
         # objects outside the colour image, which only the (wider) depth camera sees
         objects += self._depth_only_objects(pose, bin_blob, objects)
         return {"bin": bin_blob, "objects": objects}
+
+    def _top(self, blob: dict, depth: np.ndarray, pose: Pose) -> dict:
+        """Adds the blob's top: "z_top", the robust highest point (95th percentile of its points' heights), and
+        "xy_top", the median (x, y) of its points within TOP_BAND of it, i.e. the centre of the visible top surface.
+        "xyz" is a point of the side facing the camera, a few cm off the object's axis; "xy_top" is closer to it.
+        Both None if the blob has fewer than MIN_AREA points with a depth."""
+        pts, _ = self._points(blob, depth, pose)
+        if len(pts) < MIN_AREA:
+            blob["z_top"] = blob["xy_top"] = None
+            return blob
+        blob["z_top"] = float(np.percentile(pts[:, 2], 95))
+        blob["xy_top"] = np.median(pts[pts[:, 2] > blob["z_top"] - self.TOP_BAND][:, :2], axis=0)
+        return blob
+
+    def surface_height(self, xy: np.ndarray, inner: float, outer: float, side: float | None = None) -> float | None:
+        """Height of the surface around xy in the last captured depth image: the median height of the points
+        between `inner` and `outer` m from xy along x (and, if `side` is given, within `side` of it along y), e.g. the
+        belt next to an object on it. None if fewer than MIN_AREA points."""
+        v, u = np.nonzero(self.last_depth > 0)
+        pts = deproject(u, v, self.last_depth[v, u], self.K_color, self.last_pose)
+        d = np.abs(pts[:, 0] - xy[0])
+        sel = (d > inner) & (d < outer)
+        if side is not None:
+            sel &= np.abs(pts[:, 1] - xy[1]) < side
+        return float(np.median(pts[sel, 2])) if sel.sum() >= MIN_AREA else None
 
     def bin_contents(self, footprint: dict, wall: float = 0.005, max_height: float = 0.12) -> np.ndarray:
         """What is in the bin now: the 3D points (N, 3), base frame, of a fresh depth image of the head camera that fall

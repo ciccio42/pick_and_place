@@ -4,7 +4,10 @@ import argparse
 import os
 import time
 from utils.utils import *
-
+import solution
+from env import OutOfTime, Sim, load_scenes
+from controller import Controller
+from utils.arm_controller import ArmController
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -33,11 +36,6 @@ def main() -> None:
     args = parse_args()
     # env/__init__.py sets MUJOCO_GL=egl only if it is not set yet: a window needs GLFW, so set it before the import.
     os.environ["MUJOCO_GL"] = "glfw" if args.render == "online" else "egl"
-
-    import solution
-    from env import OutOfTime, Sim, load_scenes
-    from controller import Controller
-    from utils.arm_controller import ArmController
     ArmController.STEP_BY_STEP = args.step
 
     for level in args.levels[:1]:
