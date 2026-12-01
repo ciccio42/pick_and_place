@@ -209,7 +209,7 @@ class ArmController():
         return min(oriented, key=lambda c: np.abs(c[0][3:] - q0[3:]).max())
 
     def move_straight(self, position: np.ndarray, orientation: np.ndarray, orientation_cost: float | None = None,
-                      max_error: float = 0.005) -> bool:
+                      max_error: float = 0.005, duration: float | None = None) -> bool:
         """Moves the TCP along the straight segment from where it is to `position`, ending with `orientation`.
         The end pose is solved first, as move_to does (the best orientation and wrist configuration). The segment is
         cut every PATH_STEP m and solved backwards, from the end towards the start, each point's IK starting from the
@@ -218,7 +218,8 @@ class ArmController():
         Every point asks for `orientation` with orientation_cost; where that leaves the TCP more than max_error off
         the line, it is solved again with the default (low) cost, i.e. the gripper may tilt there. The arm then goes
         through all the points in one smooth motion at about STRAIGHT_SPEED. Nothing moves, and it returns False,
-        if a point is out of reach."""
+        if a point is out of reach. duration: of the motion (s), e.g. to move along with something; default: the
+        length at STRAIGHT_SPEED, at least MIN_STRAIGHT_DURATION."""
         position = np.asarray(position, float)
         start, _ = self.tcp()
         length = float(np.linalg.norm(position - start))
@@ -242,7 +243,9 @@ class ArmController():
             backwards.append(q)
         waypoints = [self.q] + backwards[::-1]
         self._pause(f"move the gripper in a straight line to {position.round(3)}")
-        move_through(self.sim, waypoints, duration=max(self.MIN_STRAIGHT_DURATION, length / self.STRAIGHT_SPEED))
+        if duration is None:
+            duration = max(self.MIN_STRAIGHT_DURATION, length / self.STRAIGHT_SPEED)
+        move_through(self.sim, waypoints, duration=duration)
         return True
 
     def reach(self, position: np.ndarray, orientation: np.ndarray, **kwargs) -> bool:

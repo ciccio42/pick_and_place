@@ -360,21 +360,26 @@ class BeltController(Controller):
         best["head_yaws"].append(yaw)
 
     def _update_speed(self) -> None:
-        """The belt's speed: the median of the tracks' own speeds (least-squares slope of y over t), from the tracks
-        observed for at least SPEED_SPAN. Tracks that do not move (an object on the table, or in the bin) are
-        dropped."""
-        speeds = []
+        """The belt's speed: one speed for all the objects (the belt moves them all alike), fitted to all the tracks
+        observed for at least SPEED_SPAN, also those already picked: a least-squares line y = y0_k - v t with its
+        own start y0_k for every track and a common slope v. Each track weighs with how long it was observed (the
+        sum of (t - its mean t)^2), so the long, precise tracks set the speed, and a track that has just appeared
+        (a few noisy positions over half a second) does not change it, as it did with a per-track estimate.
+        Tracks that do not move (an object on the table, or in the bin) are marked "still" and left out."""
+        num = den = 0.0
         for tr in self.tracks:
-            o = np.array(tr["obs"])
-            if tr["state"] != "on belt" or o[-1, 0] - o[0, 0] < self.SPEED_SPAN:
+            if tr["state"] == "still":
                 continue
-            v = -np.polyfit(o[:, 0], o[:, 2], 1)[0]
-            if v < 0.005:
+            o = np.array(tr["obs"])
+            if o[-1, 0] - o[0, 0] < self.SPEED_SPAN:
+                continue
+            dt, dy = o[:, 0] - o[:, 0].mean(), o[:, 2] - o[:, 2].mean()
+            if tr["state"] == "on belt" and -np.dot(dt, dy) / np.dot(dt, dt) < 0.005:
                 tr["state"] = "still"
-            else:
-                speeds.append(v)
-        if speeds:
-            self.speed = float(np.median(speeds))
+                continue
+            num, den = num - np.dot(dt, dy), den + np.dot(dt, dt)
+        if den > 0:
+            self.speed = float(num / den)
 
     def _position(self, tr: dict, t: float) -> tuple[float, float]:
         """Where the track's object is at time t: (x, y). After the grasp refinement, from the wrist camera's
@@ -578,20 +583,24 @@ class BeltController(Controller):
             print("   grasp pose out of reach")
             tr["state"] = "missed"
             return
-        # Phase 3 - Grasp: wait for the object, still perceiving (the speed is refined); go down onto it so as to
-        # reach the grasp height when it is on the line; close
+        # Phase 3 - Grasp: wait for the object under the gripper, still perceiving (the speed is refined); then go
+        # down along with it: a straight line that moves downstream at the belt's speed while it descends, so the
+        # object stays centred under the gripper all the way down (a vertical descent while the object moves on
+        # would bring the upstream finger down onto it when the fingers close along the belt, e.g. a block whose
+        # longer side is across the belt); close
         drop = max(arm.MIN_STRAIGHT_DURATION, (wait_z - grasp_z) / arm.STRAIGHT_SPEED)
-        late = self.sim.time - (self._crossing_time(tr, line) - drop)
+        late = self.sim.time - self._crossing_time(tr, line)
         if late > 0:
             print(f"   the gripper got over the line {late:.2f} s late")
         while True:
-            t_drop = self._crossing_time(tr, line) - drop
+            t_drop = self._crossing_time(tr, line)
             if self.sim.time >= t_drop:
                 break
             self.sim.step(max(1, int(round(min(self.WAIT, t_drop - self.sim.time) / self.sim.model.opt.timestep))))
             if t_drop - self.sim.time > self.WAIT:
                 self._perceive()
-        arm.move_straight(np.array([x, line, grasp_z]), R, orientation_cost=cost)
+        _, y_now = self._position(tr, self.sim.time)
+        arm.move_straight(np.array([x, y_now - self.speed * drop, grasp_z]), R, orientation_cost=cost, duration=drop)
         if not arm.grasp_object(wait=self.GRASP_WAIT):
             print("   grasp missed")
             tr["state"] = "missed"
