@@ -97,9 +97,15 @@ class HeadCamera(Camera):
     # splitting overlapping objects of one colour (see _split_by_depth)
     SPLIT_CELL_M = 0.005         # m, side of the top-down grid
     SPLIT_CLOSE_CELLS = 1        # cells: closing that bridges the depth noise inside one object
-    # objects outside the colour image, found in the depth image alone (see _depth_only_objects)
-    DEPTH_HEIGHT = (0.01, 0.25)  # m above the table: an object's points (lower: the table, the container's floor;
-                                 # higher: arm)
+    # objects found in the depth image (see _depth_objects): outside the colour image, and, with DEPTH_BACKUP, those
+    # the colour filter missed anywhere (unsaturated, in a deep shadow, with highlights)
+    DEPTH_BACKUP = True          # False: only outside the colour image, heights above the table (no support map)
+    DEPTH_HEIGHT = (0.015, 0.25) # m above the supporting surface: an object's points (lower: the surface; higher: arm)
+    SUPPORT_CELL = 0.01          # m, cell of the top-down height map of the supporting surfaces (_support_height)
+    SUPPORT_WINDOW = 0.09        # m: wider than any object, narrower than the belt: the opening removes the objects
+                                 # and keeps the table and the belt
+    ARM_CLEARANCE = 0.08         # m, points this close to a segment between the arm's links are the arm
+    ARM_BODIES = ("base_link", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "link8", "d435")
     DEPTH_BASE_CLEAR = 0.15      # m, points closer than this to the robot's base (x, y) belong to the arm
     DEPTH_MIN_PX = 100           # pixels: smaller groups are noise
     DEPTH_SAME_OBJECT = 0.05     # m: a group this close to an object found in colour is that object's part
@@ -115,14 +121,12 @@ class HeadCamera(Camera):
         others are objects. Returns {"container": blob or None, "objects": [blob, ...]}; see find_blobs and _locate for
         a blob's fields ("xyz": a point of its visible surface, base frame). The container also has "footprint": the
         rectangle it covers seen from above, {"centre": (x, y), "yaw": rad, "size": (along yaw, across), "top": rim
-        height} in m, or None. Objects outside the colour image, seen only by the depth camera, are added at the end of
-        the list
-        (see _depth_only_objects): they have "source": "depth" and "hue": None.
-        find_container: False when the container is already known (it does not move): every blob is then returned as an
-        object
-        ("container": None), and the caller discards those in the container. Looking for it again would not be safe:
-        when the arm hides part of the container, a large object near the camera (a tall bottle) can be the largest
-        blob."""
+        height} in m, or None. The objects the colour filter did not find, seen by the depth camera only, are added at
+        the end of the list (see _depth_objects): they have "source": "depth" and "hue": None.
+        find_container: False when the container is already known (it does not move): every blob is then returned as
+        an object ("container": None), and the caller discards those in the container. Looking for it again would not
+        be safe: when the arm hides part of the container, a large object near the camera (a tall bottle) can be the
+        largest blob."""
         color, depth, pose = self.capture()
         blobs = [self._locate(b, depth, pose) for b in find_blobs(color)]
         container_blob, objects = None, []
@@ -150,8 +154,8 @@ class HeadCamera(Camera):
         if find_container and (container_blob is not None or objects):
             # the caller saves the images itself when it does not look for the container (it knows which are detections)
             self.save_debug(objects, container_blob)
-        # objects outside the colour image, which only the (wider) depth camera sees
-        objects += self._depth_only_objects(pose, container_blob, objects)
+        # objects that only the depth camera sees: outside the colour image, or missed by the colour filter
+        objects += self._depth_objects(pose, container_blob, objects)
         return {"container": container_blob, "objects": objects}
 
     def _top(self, blob: dict, depth: np.ndarray, pose: Pose) -> dict:
@@ -159,7 +163,10 @@ class HeadCamera(Camera):
         "xy_top", the median (x, y) of its points within TOP_BAND of it, i.e. the centre of the visible top surface.
         "xyz" is a point of the side facing the camera, a few cm off the object's axis; "xy_top" is closer to it.
         Both None if the blob has fewer than MIN_AREA points with a depth."""
-        pts, _ = self._points(blob, depth, pose)
+        return self._top_from_points(blob, self._points(blob, depth, pose)[0])
+
+    def _top_from_points(self, blob: dict, pts: np.ndarray) -> dict:
+        """Adds "z_top", "xy_top" and "yaw_top" (see _top) computed from the blob's 3D points (N, 3), base frame."""
         if len(pts) < MIN_AREA:
             blob["z_top"] = blob["xy_top"] = blob["yaw_top"] = None
             return blob
@@ -200,49 +207,105 @@ class HeadCamera(Camera):
                   & (pts[:, 2] < footprint["top"] + max_height))
         return pts[inside]
 
-    def _depth_only_objects(self, pose: Pose, container_blob: dict | None, objects: list[dict]) -> list[dict]:
-        """Objects the colour image cannot see: the depth camera's field of view is wider, so an object near the
-        border of the scene can be in the depth image only. In the depth pixels whose ray falls outside the colour
-        image, the points DEPTH_HEIGHT above the table (its height: the median of the points around the overall
-        median height, the table being most of the image) and not at the robot's base are grouped into connected
-        regions. A group is dropped if it is a piece of an object already found in colour (within DEPTH_SAME_OBJECT),
-        or a piece of the container's wall (near the container, at its rim's height). The others are returned as object
-        blobs with "source": "depth", "hue": None, "xyz" (median of the group's points), "z_top", "area", "valid_px"."""
+    def _arm_points(self, pts: np.ndarray) -> np.ndarray:
+        """Boolean mask of the points (N, 3), base frame, that belong to the arm: within ARM_CLEARANCE of a segment
+        between consecutive bodies of the arm (ARM_BODIES; their positions are the robot's own state, from its joint
+        angles, not a measurement of the scene)."""
+        joints = np.array([self.sim.data.body(b).xpos for b in self.ARM_BODIES])
+        near = np.zeros(len(pts), bool)
+        for a, b in zip(joints[:-1], joints[1:]):
+            ab = b - a
+            t = np.clip((pts - a) @ ab / max(float(ab @ ab), 1e-9), 0.0, 1.0)
+            near |= np.linalg.norm(pts - (a + t[:, None] * ab), axis=1) < self.ARM_CLEARANCE
+        return near
+
+    def _support_height(self, pts: np.ndarray, table_z: float) -> np.ndarray:
+        """Height of the supporting surface (table, belt, container's floor) under each point (N, 3), base frame.
+        Top-down height map (SUPPORT_CELL; per cell the lowest point), then a grey-scale opening over SUPPORT_WINDOW:
+        the minimum over the window removes whatever is narrower than it (the objects, the container's thin walls),
+        the maximum restores the wider surfaces (the table, the belt raised over it). Cells without points do not
+        count; where nothing is known, table_z."""
+        cell = self.SUPPORT_CELL
+        surface = pts[pts[:, 2] < table_z + self.DEPTH_HEIGHT[1]]
+        if not len(surface):
+            return np.full(len(pts), table_z)
+        lo = surface[:, :2].min(axis=0)
+        ij = np.floor((surface[:, :2] - lo) / cell).astype(int)
+        grid = np.full(ij.max(axis=0) + 1, np.inf)
+        np.minimum.at(grid, (ij[:, 0], ij[:, 1]), surface[:, 2])
+        k = int(round(self.SUPPORT_WINDOW / cell)) | 1
+        eroded = ndimage.minimum_filter(grid, size=k, mode="nearest")
+        eroded[np.isinf(eroded)] = -np.inf
+        support = ndimage.maximum_filter(eroded, size=k, mode="nearest")
+        support[~np.isfinite(support)] = table_z
+        q = np.floor((pts[:, :2] - lo) / cell).astype(int)
+        inside = np.all((q >= 0) & (q < grid.shape), axis=1)
+        out = np.full(len(pts), table_z)
+        out[inside] = support[q[inside, 0], q[inside, 1]]
+        return out
+
+    def _depth_objects(self, pose: Pose, container_blob: dict | None, objects: list[dict]) -> list[dict]:
+        """Objects found in the depth image: the points DEPTH_HEIGHT above their supporting surface, not on the arm
+        nor at its base, grouped into connected regions of the depth image. With DEPTH_BACKUP the whole image is
+        searched, the heights being above the local surface (_support_height: the table, or the belt on the
+        conveyor), so that the depth backs up the colour filter: an object it missed (unsaturated, dark, with
+        highlights) is found here. Without it, only the pixels outside the colour image (the depth camera's field of
+        view is wider) above the table's height (the median of the points around the overall median height).
+        A group is dropped if it is a piece of an object already found in colour (within DEPTH_SAME_OBJECT), a piece of
+        the container (inside its footprint, or at its rim's height near it), or smaller than DEPTH_MIN_PX. The others
+        are returned as object blobs with "source": "depth", "hue": None, "xyz" (median of the group's points), "z_top",
+        "xy_top", "yaw_top" (see _top), "area", "valid_px"."""
         depth, Kd, Kc = self.raw_depth, self.K_depth, self.K_color
         h, w = depth.shape
-        v, u = np.mgrid[0:h, 0:w]
-        uc = (u - Kd[0, 2]) / Kd[0, 0] * Kc[0, 0] + Kc[0, 2]
-        vc = (v - Kd[1, 2]) / Kd[1, 1] * Kc[1, 1] + Kc[1, 2]
-        outside_color = ~((uc >= -0.5) & (uc <= w - 0.5) & (vc >= -0.5) & (vc <= h - 0.5))
         valid = depth > 0
-        pts = np.zeros((h, w, 3))
         vv, uu = np.nonzero(valid)
-        pts[vv, uu] = deproject(uu, vv, depth[vv, uu], Kd, pose)
-        z = pts[valid][:, 2]
+        pts = deproject(uu, vv, depth[vv, uu], Kd, pose)
+        z = pts[:, 2]
         table_z = float(np.median(z[np.abs(z - np.median(z)) < 0.05]))
-        height = pts[..., 2] - table_z
-        candidates = (valid & outside_color & (height > self.DEPTH_HEIGHT[0]) & (height < self.DEPTH_HEIGHT[1])
-                      & (np.hypot(pts[..., 0], pts[..., 1]) > self.DEPTH_BASE_CLEAR))
-        labels, n = ndimage.label(ndimage.binary_opening(candidates, iterations=2))
-        known = [o["xyz"][:2] for o in objects if o.get("xyz") is not None]
+        candidate = (np.hypot(pts[:, 0], pts[:, 1]) > self.DEPTH_BASE_CLEAR) & ~self._arm_points(pts)
+        if self.DEPTH_BACKUP:
+            height = z - table_z
+            height[candidate] = z[candidate] - self._support_height(pts[candidate], table_z)
+        else:
+            height = z - table_z
+            uc = (uu - Kd[0, 2]) / Kd[0, 0] * Kc[0, 0] + Kc[0, 2]
+            vc = (vv - Kd[1, 2]) / Kd[1, 1] * Kc[1, 1] + Kc[1, 2]
+            candidate &= ~((uc >= -0.5) & (uc <= w - 0.5) & (vc >= -0.5) & (vc <= h - 0.5))
+        candidate &= (height > self.DEPTH_HEIGHT[0]) & (height < self.DEPTH_HEIGHT[1])
+        image = np.zeros((h, w), bool)
+        image[vv[candidate], uu[candidate]] = True
+        points = np.zeros((h, w, 3))
+        points[vv, uu] = pts
+        labels, n = ndimage.label(ndimage.binary_opening(image, iterations=2))
+        known = [o[key][:2] for o in objects for key in ("xyz", "xy_top") if o.get(key) is not None]
         fp = None if container_blob is None else container_blob.get("footprint")
         found = []
         for k in range(1, n + 1):
             m = labels == k
             if m.sum() < self.DEPTH_MIN_PX:
                 continue
-            p = pts[m]
+            p = points[m]
             xy, top = np.median(p[:, :2], axis=0), float(np.percentile(p[:, 2], 95))
             if any(np.hypot(*(xy - q)) < self.DEPTH_SAME_OBJECT for q in known):
                 continue
-            if fp is not None and (np.hypot(*(xy - fp["centre"])) < self.DEPTH_CONTAINER_WALL_DIST
-                                   and abs(top - fp["top"]) < self.DEPTH_CONTAINER_RIM_TOL):
+            if fp is not None and (self._in_footprint(xy, fp, margin=0.03)
+                                   or (np.hypot(*(xy - fp["centre"])) < self.DEPTH_CONTAINER_WALL_DIST
+                                       and abs(top - fp["top"]) < self.DEPTH_CONTAINER_RIM_TOL)):
                 continue
-            found.append({"source": "depth", "hue": None, "rgb": None, "area": int(m.sum()), "valid_px": int(m.sum()),
-                          "xyz": np.array([xy[0], xy[1], float(np.median(p[:, 2]))]), "z_top": top,
-                          "mask": np.zeros((h, w), bool), "centroid": None, "bbox": None})
+            blob = {"source": "depth", "hue": None, "rgb": None, "area": int(m.sum()), "valid_px": int(m.sum()),
+                    "xyz": np.array([xy[0], xy[1], float(np.median(p[:, 2]))]),
+                    "mask": np.zeros(self.last_color.shape[:2], bool), "centroid": None, "bbox": None}
+            found.append(self._top_from_points(blob, p))
             known.append(xy)
         return found
+
+    @staticmethod
+    def _in_footprint(xy: np.ndarray, fp: dict, margin: float = 0.0) -> bool:
+        """True if xy lies inside the container's footprint (see localize_objects) grown by `margin`."""
+        c, s = np.cos(fp["yaw"]), np.sin(fp["yaw"])
+        d = np.asarray(xy) - fp["centre"]
+        local = np.array([c * d[0] + s * d[1], -s * d[0] + c * d[1]])
+        return bool(np.all(np.abs(local) < np.asarray(fp["size"]) / 2 + margin))
 
     def _merge_into_container(self, container_blob: dict, others: list[dict]) -> tuple[dict, list[dict]]:
         """Moves into the container the blobs of its hue that are pieces of it, cut off by the robot, a shadow or the
@@ -300,6 +363,11 @@ class WristCamera(Camera):
     MIN_TOP_PX = 20              # pixels needed on the top surface
     TABLE_RING_PX = (10, 30)     # px, the ring around the target's blob where the table's height is measured
     ROUND_RATIO = 1.15           # top surfaces whose bounding rectangles vary less than this with the angle are round
+    # depth backup (see _depth_blob): the target when no colour blob matches it
+    DEPTH_BACKUP = True
+    SURFACE_RING = (0.08, 0.14)  # m from the target: the supporting surface around it (table or belt)
+    MIN_HEIGHT = 0.015           # m above that surface: the target's points
+    ABOVE_TOP = 0.06             # m above the target's expected top: higher points are the gripper's own fingers
     BORDER_PX = 2                # px: a blob this close to the image's border is cut by it (whole=True)
     RING_RESIDUAL = 0.2          # a top whose points lie on a circle (residual / radius below this) is a ring: a cup's
                                  # rim
@@ -329,15 +397,20 @@ class WristCamera(Camera):
 
         # the target's blob: same hue as seen by the head camera, close to where the head camera put it
         candidates = []
-        for b in find_blobs(color):
+        # a target found by the head's depth backup has no hue: it is looked for in depth (a colour blob near it would
+        # be another object)
+        for b in ([] if target["hue"] is None and self.DEPTH_BACKUP else find_blobs(color)):
             if target["hue"] is not None and hue_distance(b["hue"], target["hue"]) > self.MAX_HUE_DIFF:
-                continue                # (a target found by depth only has no hue: any blob close to it)
+                continue                # (without DEPTH_BACKUP, a target without a hue: any blob close to it)
             pts, vu = self._points(b, depth, pose)
             if len(pts) < MIN_AREA:
                 continue
             dist = np.hypot(*(np.median(pts[:, :2], axis=0) - target["xyz"][:2]))
             if dist < self.MAX_DIST_M:
                 candidates.append((dist, b, pts, vu))
+        if not candidates and self.DEPTH_BACKUP:
+            found = self._depth_blob(target, depth, pose)
+            candidates = [] if found is None else [found]
         if not candidates:
             return None
         _, blob, pts, (v, u) = min(candidates, key=lambda c: c[0])
@@ -371,6 +444,39 @@ class WristCamera(Camera):
             top_mask[v[top], u[top]] = True
             self.save_debug([blob_from_mask(top_mask, blob)], suffix="top")
         return result
+
+    def _depth_blob(self, target: dict, depth: np.ndarray,
+                    pose: Pose) -> tuple[float, dict, np.ndarray, tuple[np.ndarray, np.ndarray]] | None:
+        """The target found in the depth image only, when the colour filter did not find it (an unsaturated object,
+        or one found by the head's depth backup, without a hue): the supporting surface around the target's expected
+        position (20th percentile of the points SURFACE_RING away from it), the points MIN_HEIGHT above it, within
+        MAX_DIST_M of the target and not above its expected top + ABOVE_TOP (the gripper's fingers are in the image),
+        and of them the connected region of the image with the most points. Returns (distance from the target, blob,
+        its points, their pixels (v, u)) as the colour candidates of localize_grasp_point, or None."""
+        valid = depth > 0
+        vv, uu = np.nonzero(valid)
+        pts = deproject(uu, vv, depth[vv, uu], self.K_color, pose)
+        d = np.hypot(pts[:, 0] - target["xyz"][0], pts[:, 1] - target["xyz"][1])
+        ring = (d > self.SURFACE_RING[0]) & (d < self.SURFACE_RING[1])
+        if ring.sum() < MIN_AREA:
+            return None
+        surface = float(np.percentile(pts[ring, 2], 20))
+        top = target.get("z_top") if target.get("z_top") is not None else target["xyz"][2]
+        sel = (d < self.MAX_DIST_M) & (pts[:, 2] > surface + self.MIN_HEIGHT) & (pts[:, 2] < top + self.ABOVE_TOP)
+        image = np.zeros(depth.shape, bool)
+        image[vv[sel], uu[sel]] = True
+        labels, n = ndimage.label(ndimage.binary_opening(image, iterations=1))
+        if n == 0:
+            return None
+        sizes = np.bincount(labels.ravel(), minlength=n + 1)
+        sizes[0] = 0
+        mask = labels == int(np.argmax(sizes))
+        if mask.sum() < MIN_AREA:
+            return None
+        blob = blob_from_mask(mask, {"hue": None, "rgb": None, "source": "depth"})
+        bpts, vu = self._points(blob, depth, pose)
+        logger.debug(f"wrist camera: target found in depth only ({int(mask.sum())} px)")
+        return float(np.hypot(*(np.median(bpts[:, :2], axis=0) - target["xyz"][:2]))), blob, bpts, vu
 
     def _surface_height(self, blob: dict, color: np.ndarray, depth: np.ndarray, pose: Pose) -> float | None:
         """Height (m) of the surface around `blob`: the median height of the points in a ring TABLE_RING_PX pixels

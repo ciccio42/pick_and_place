@@ -322,8 +322,8 @@ class ConveyorController(Controller):
             self.container = result["container"]
         detected = []                   # the objects on the belt in this image (debug images)
         for o in result["objects"]:
-            if o.get("source") == "depth" or o.get("xy_top") is None:
-                continue        # depth-only groups on the belt are the belt itself, raised over the table
+            if o.get("xy_top") is None or (o.get("source") == "depth" and not hp.DEPTH_BACKUP):
+                continue        # without the support map, depth-only groups on the belt are the belt itself
             x, y = o["xy_top"]
             if not self.VIEW_Y[0] <= y <= self.VIEW_Y[1] or self._in_container(o["xy_top"]):
                 continue
