@@ -38,6 +38,11 @@ class Controller():
     UNDER_OBJECT = 0.045            # m: what is in the container this close to the release point is under the held
                                     # object
                                     # (an object's radius, up to ~35 mm, + 10 mm)
+    DEEP_CONTAINER = 0.07           # m, a container whose rim is higher than this above the table is a deep box
+                                    # (level 2, ~0.11 m), not a tray (~0.04 m) (_release_point)
+    SAME_SLOT = 0.005               # m, a release point this close to a slot used that slot (_release_point)
+    OCCUPIED_ABOVE_FLOOR = 0.02     # m, a slot where the head camera measures this far above the container's floor
+                                    # is occupied (_release_point)
     MAX_OBJECT_HEIGHT = 0.17        # m, the tallest objects (bottles) of the example scenes
     LIFT_CLEARANCE = 0.02           # m, lifted object's bottom above the tallest objects
     DEBUG_DIR: str | None = None    # debug: where to save the camera images when no debug_dir is passed (main.py)
@@ -78,16 +83,22 @@ class Controller():
         """One control step; returns False when there is nothing left to do. Implemented by the subclasses."""
         raise NotImplementedError
 
-    def _release_point(self) -> np.ndarray:
-        """Where to release the next object: a 3 x 3 grid of points inside the container's footprint (the rectangle the
-        container covers seen from above, close enough to the centre that the open fingers stay WALL_CLEARANCE from the
-        inner walls: half the inner side - FINGER_HALF_SPAN - WALL_CLEARANCE; about 78 mm for the level 1 tray, about
-        20-25 mm for the narrow box of level 2), and of these the one farthest from the objects
-        already released... precisely: the point where what is already in the container under the object is lowest (the
-        centre when the container is empty); between points equally low (to the cm), the farthest from the objects
-        already released. Objects released apart do not land on each other, and the fingers going down do
-        not touch them. If the container is only partly visible, the footprint is the visible part, and the points stay
-        in it, i.e. inside the container."""
+    def _release_point(self, table_z: float) -> np.ndarray:
+        """Where to release the next object: one of a 3 x 3 grid of slots inside the container's footprint (the
+        rectangle the container covers seen from above), close enough to the centre that the open fingers stay
+        WALL_CLEARANCE from the inner walls (half the inner side - FINGER_HALF_SPAN - WALL_CLEARANCE: about 78 mm for the
+        level 1 tray, about 20-25 mm for the narrow box of level 2).
+        A deep container (rim more than DEEP_CONTAINER above table_z, the box of level 2) is narrow: its slots are a
+        few cm apart, and the objects are stacked where what is already in it is lowest (the centre first, then the
+        lowest slot, unmeasured slots last, then the farthest from the objects already released).
+        A low container (the tray of levels 1 and 3) is filled from its far end: the slots in order of distance from the robot's base, farthest
+        first, so the arm always releases on the free side, nearer to itself. A slot already used is never used again,
+        whatever the head camera sees there (an object in it can be hidden by the arm or by taller objects: unseen is
+        not empty). A free slot where the head camera measures something higher than the container's floor
+        (OCCUPIED_ABOVE_FLOOR, e.g. an object that rolled there) is skipped too. When no slot is left, the one where
+        what is in the container is lowest (unmeasured slots last), then the farthest from the objects already
+        released. If the container is only partly visible, the footprint is the visible part, and the slots stay in it,
+        i.e. inside the container."""
         fp = self.container.get("footprint")
         if fp is None:
             return self.container["xyz"][:2]
@@ -96,12 +107,21 @@ class Controller():
         half = [max(0.0, side / 2 - self.CONTAINER_WALL - reach) for side in fp["size"]]
         slots = [fp["centre"] + i * half[0] * np.array([c, s]) + j * half[1] * np.array([-s, c])
                  for i in (0, -1, 1) for j in (0, -1, 1)]
-        if not self.placed_xy:
-            return slots[0]
-        # lowest first: what is under the object there (a tall object already standing in the container would make it
-        # drop from above the rim and bounce out); then farthest from the objects already released
-        return min(slots, key=lambda p: (round(self._container_top_near(p, default=-np.inf), 2),
-                                         -min(np.hypot(*(p - q)) for q in self.placed_xy)))
+        if fp["top"] - table_z > self.DEEP_CONTAINER:
+            if not self.placed_xy:
+                return slots[0]
+            return min(slots, key=lambda p: (round(self._container_top_near(p, default=np.inf), 2),
+                                             -min(np.hypot(*(p - q)) for q in self.placed_xy)))
+        slots.sort(key=lambda p: -np.hypot(*p))                 # far end first (the base is the frame's origin)
+        tops = [self._container_top_near(p, default=np.nan) for p in slots]
+        floor = np.nanmin(tops) if not np.all(np.isnan(tops)) else np.nan  # the lowest measured: the container's floor
+        used = [any(np.hypot(*(p - q)) < self.SAME_SLOT for q in self.placed_xy) for p in slots]
+        for p, top, u in zip(slots, tops, used):
+            if not u and not (top > floor + self.OCCUPIED_ABOVE_FLOOR):    # unmeasured (nan) counts as free
+                return p
+        # every slot used or occupied: the lowest measured (unmeasured last), then the farthest from the objects
+        return min(zip(slots, tops), key=lambda st: (np.inf if np.isnan(st[1]) else round(st[1], 2),
+                                                     -min(np.hypot(*(st[0] - q)) for q in self.placed_xy)))[0]
 
     def _release_height(self, xy: np.ndarray, table_z: float, payload_offset: float) -> float:
         """TCP height for the release, from the container's height (its rim, measured by the head camera):
@@ -176,7 +196,7 @@ class Controller():
         """Phase 4 - Place: over a free point of the container, the object's bottom just above the container's floor
         (table_z: the table the container stands on). Returns False if the container is out of reach (the object is
         still held)."""
-        release_xy = self._release_point()
+        release_xy = self._release_point(table_z)
         release_z = self._release_height(release_xy, table_z, payload_offset)
         if not self.arm.place([release_xy[0], release_xy[1], release_z], grasp_R):
             logger.warning("place failed (container out of reach)")
@@ -307,6 +327,10 @@ class ConveyorController(Controller):
         super().__init__(sim, debug_dir)
         self.arm.STRAIGHT_SPEED = self.STRAIGHT_SPEED
         self.arm.ALLOW_FLIP = False      # keep the wrist camera upstream (GRASP_R)
+        # no depth backup on the belt: the moving belt and the arm over it give depth-only groups that are not
+        # objects (grasps on nothing); only the colour blobs are tracked and refined
+        self.head_camera.DEPTH_BACKUP = False
+        self.wrist_camera.DEPTH_BACKUP = False
         self.container: dict | None = None
         self.tracks: list[dict] = []        # {"hue", "obs": [(t, x, y, z_top)], "state": "on belt"|"picked"|"missed"}
         self.speed: float | None = None     # m/s, the belt's, towards -y
